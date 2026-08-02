@@ -1,0 +1,30 @@
+FROM node:24-alpine AS build
+WORKDIR /app
+ARG VITE_API_BASE_URL=https://api.bigsamgl.com
+ARG VITE_APP_ENV=production
+ARG VITE_USE_LOCAL_AUTH=false
+ARG VITE_USE_LOCAL_INTEGRATIONS=false
+ARG VITE_USE_LOCAL_DATA=false
+ARG VITE_USE_MOCK_AUTH=false
+ARG VITE_USE_MOCK_INTEGRATIONS=false
+ARG VITE_USE_MOCK_ATTENDANCE=false
+ARG VITE_USE_MOCK_DATA=false
+ENV VITE_API_BASE_URL=$VITE_API_BASE_URL \
+    VITE_APP_ENV=$VITE_APP_ENV \
+    VITE_USE_LOCAL_AUTH=$VITE_USE_LOCAL_AUTH \
+    VITE_USE_LOCAL_INTEGRATIONS=$VITE_USE_LOCAL_INTEGRATIONS \
+    VITE_USE_LOCAL_DATA=$VITE_USE_LOCAL_DATA \
+    VITE_USE_MOCK_AUTH=$VITE_USE_MOCK_AUTH \
+    VITE_USE_MOCK_INTEGRATIONS=$VITE_USE_MOCK_INTEGRATIONS \
+    VITE_USE_MOCK_ATTENDANCE=$VITE_USE_MOCK_ATTENDANCE \
+    VITE_USE_MOCK_DATA=$VITE_USE_MOCK_DATA
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY . .
+RUN npm run check
+
+FROM nginx:1.29-alpine
+COPY nginx.conf /etc/nginx/conf.d/default.conf
+COPY --from=build /app/dist /usr/share/nginx/html
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 CMD wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1
