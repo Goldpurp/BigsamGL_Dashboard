@@ -1,8 +1,9 @@
 import { strToU8, zipSync } from 'fflate'
-import { BRAND_LOGO_PATH } from '../components/BrandLogo'
 import { companyDocumentInfo, documentIssuerFromRows } from './company'
+import type { BranchId } from '../types'
+import type { OperatingBranchId } from './branch-scope'
 
-export type ExportFormat = 'csv' | 'excel' | 'word' | 'json' | 'pdf'
+export type ExportFormat = 'excel' | 'word' | 'pdf'
 type CellValue = string | number | boolean | null | undefined
 type Row = Record<string, CellValue>
 
@@ -61,11 +62,11 @@ function excelCell(reference: string, value: CellValue, style = 0) {
   return `<c r="${reference}" s="${style}" t="inlineStr"><is><t xml:space="preserve">${xml(value)}</t></is></c>`
 }
 
-function exportMeta(title: string, rows: Row[]) {
-  const issuer = documentIssuerFromRows(rows)
-  const branchLabel = issuer.branch ? `${issuer.branch.name} branch` : 'All branches'
-  const address = issuer.branch?.address ?? 'Manchester · Lagos · Guangzhou'
-  const phone = issuer.branch?.phone ?? companyDocumentInfo.email
+function exportMeta(title: string, rows: Row[], branch: OperatingBranchId) {
+  const issuer = documentIssuerFromRows(rows, branch)
+  const branchLabel = `${issuer.branch.name} hub`
+  const address = issuer.branch.address
+  const phone = issuer.branch.phone
   const generatedAt = new Date().toLocaleString()
   return {
     title,
@@ -79,11 +80,11 @@ function exportMeta(title: string, rows: Row[]) {
   }
 }
 
-export function createExcelWorkbook(title: string, rows: Row[]) {
+export function createExcelWorkbook(title: string, rows: Row[], branch: OperatingBranchId) {
   const headers = Object.keys(rows[0] ?? {})
   const lastColumn = columnName(Math.max(0, headers.length - 1))
   const lastRow = rows.length + 7
-  const meta = exportMeta(title, rows)
+  const meta = exportMeta(title, rows, branch)
   const sheetName = title.replace(/[\\/*?:[\]]/g, ' ').trim().slice(0, 31) || 'Report'
   const widths = headers.map((header) => {
     const maximum = rows.reduce((longest, row) => Math.max(longest, safeCell(row[header]).length), header.length)
@@ -157,9 +158,9 @@ function wordParagraph(value: CellValue, bold = false, size = 18, color = '24324
   return `<w:p>${shading ? `<w:pPr><w:shd w:fill="${shading}"/></w:pPr>` : ''}<w:r><w:rPr>${bold ? '<w:b/>' : ''}<w:color w:val="${color}"/><w:sz w:val="${size}"/></w:rPr><w:t xml:space="preserve">${xml(value)}</w:t></w:r></w:p>`
 }
 
-export function createWordDocument(title: string, rows: Row[]) {
+export function createWordDocument(title: string, rows: Row[], branch: OperatingBranchId) {
   const headers = Object.keys(rows[0] ?? {})
-  const meta = exportMeta(title, rows)
+  const meta = exportMeta(title, rows, branch)
   const tableRow = (values: CellValue[], header = false) => `<w:tr>${values.map((value) => `<w:tc><w:tcPr>${header ? '<w:shd w:fill="11866A"/>' : ''}</w:tcPr>${wordParagraph(value, header, header ? 18 : 16, header ? 'FFFFFF' : '334155')}</w:tc>`).join('')}</w:tr>`
   const document = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${wordParagraph(companyDocumentInfo.name, true, 34, 'FFFFFF', '0F2B46')}${wordParagraph(companyDocumentInfo.tagline, false, 17, 'D5F2E8', '0F2B46')}${wordParagraph(title, true, 28, '0F2B46')}${wordParagraph(`Issued by ${meta.branchLabel}`, true, 18, '11866A')}${wordParagraph(meta.address, false, 18, '334155')}${wordParagraph(`${meta.contact} · ${companyDocumentInfo.companyNumber} · ${companyDocumentInfo.vatNumber}`, false, 16, '64748B')}${wordParagraph(`Generated ${meta.generatedAt} · ${meta.recordCount}`, false, 16, '64748B')}<w:p/><w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/><w:tblLayout w:type="autofit"/><w:tblBorders><w:top w:val="single" w:sz="4" w:color="DCE5E1"/><w:left w:val="single" w:sz="4" w:color="DCE5E1"/><w:bottom w:val="single" w:sz="4" w:color="DCE5E1"/><w:right w:val="single" w:sz="4" w:color="DCE5E1"/><w:insideH w:val="single" w:sz="4" w:color="DCE5E1"/><w:insideV w:val="single" w:sz="4" w:color="DCE5E1"/></w:tblBorders></w:tblPr>${tableRow(headers, true)}${rows.map((row) => tableRow(headers.map((header) => row[header]))).join('')}</w:tbl><w:p/><w:p><w:r><w:rPr><w:color w:val="94A3B8"/><w:sz w:val="14"/></w:rPr><w:t xml:space="preserve">System-generated from BiGSAM Control Centre. Check branch scope, dates and document numbers before sharing.</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="16838" w:h="11906" w:orient="landscape"/><w:pgMar w:top="720" w:right="540" w:bottom="720" w:left="540" w:header="360" w:footer="360" w:gutter="0"/></w:sectPr></w:body></w:document>`
   const files: Record<string, Uint8Array> = {
@@ -174,32 +175,268 @@ export function createWordDocument(title: string, rows: Row[]) {
   return zipSync(files, { level:6 })
 }
 
-function tableMarkup(title: string, rows: Row[]) {
-  const headers = Object.keys(rows[0] ?? {})
-  const meta = exportMeta(title, rows)
-  const escape = (value: CellValue) => xml(value)
-  return `<html><head><meta charset="utf-8"><title>${escape(title)}</title><style>@page{size:A4 landscape;margin:12mm}*{box-sizing:border-box}body{font-family:Arial,sans-serif;color:#24324a;padding:0;margin:0;background:#fff}.doc-head{display:flex;align-items:flex-start;justify-content:space-between;gap:24px;padding:18px 0;border-bottom:3px solid #0f2b46}.brand{display:flex;align-items:center;gap:14px}.brand img{width:88px;height:72px;object-fit:contain}.brand strong{display:block;font-size:22px;color:#0f2b46}.brand span{display:block;margin-top:4px;color:#11866a;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.08em}.doc-title{text-align:right}.doc-title h1{margin:0;color:#0f2b46;font-size:22px}.doc-title p{margin:6px 0 0;color:#64748b;font-size:11px}.issuer{display:grid;grid-template-columns:1.25fr 1fr 1fr;gap:12px;margin:14px 0;padding:12px;border:1px solid #dce5e1;border-radius:12px;background:#f8fbfa}.issuer span{display:block;color:#7b8794;font-size:9px;text-transform:uppercase;font-weight:700}.issuer strong{display:block;margin-top:4px;color:#22324a;font-size:12px}.issuer p{margin:4px 0 0;color:#64748b;font-size:10px;line-height:1.4}table{width:100%;border-collapse:collapse;font-size:10px}th{background:#11866a;color:white;text-align:left;text-transform:uppercase;letter-spacing:.04em}th,td{border:1px solid #dce5e1;padding:7px;vertical-align:top}tbody tr:nth-child(even){background:#f8fbfa}.foot{display:flex;justify-content:space-between;margin-top:14px;padding-top:10px;border-top:1px solid #dce5e1;color:#7b8794;font-size:9px}</style></head><body><header class="doc-head"><div class="brand"><img src="${BRAND_LOGO_PATH}" alt="${escape(companyDocumentInfo.name)}"><div><strong>${escape(companyDocumentInfo.name)}</strong><span>${escape(companyDocumentInfo.tagline)}</span></div></div><div class="doc-title"><h1>${escape(title)}</h1><p>${escape(meta.generatedAt)} · ${escape(meta.recordCount)}</p></div></header><section class="issuer"><div><span>Issued by</span><strong>${escape(meta.branchLabel)}</strong><p>${escape(meta.address)}</p></div><div><span>Contact</span><strong>${escape(companyDocumentInfo.email)}</strong><p>${escape(meta.phone)} · ${escape(companyDocumentInfo.website)}</p></div><div><span>Company</span><strong>${escape(companyDocumentInfo.companyNumber)}</strong><p>${escape(companyDocumentInfo.vatNumber)}</p></div></section><table><thead><tr>${headers.map((header) => `<th>${escape(header)}</th>`).join('')}</tr></thead><tbody>${rows.map((row) => `<tr>${headers.map((header) => `<td>${escape(row[header])}</td>`).join('')}</tr>`).join('')}</tbody></table><footer class="foot"><span>System-generated from BiGSAM Control Centre</span><span>Check branch scope and document numbers before sharing</span></footer></body></html>`
+function pdfSafe(value: CellValue) {
+  return safeCell(value)
+    .replaceAll('\u00a3', '\\243')
+    .replaceAll('\u20a6', 'NGN ')
+    .replaceAll('\u20ac', 'EUR ')
+    .replaceAll('\u00a5', 'CNY ')
+    .replace(/[\u2010-\u2015]/g, '-')
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201c\u201d]/g, '"')
+    .replace(/[^\x20-\x7E\\]/g, ' ')
+    .replace(/\\(?!243)/g, '\\\\')
+    .replace(/([()])/g, '\\$1')
+    .replace(/\s+/g, ' ')
+    .trim()
 }
 
-export function exportRecords(format: ExportFormat, filename: string, rows: Row[]) {
+function pdfText(value: CellValue, x: number, y: number, size = 8, bold = false, color = '0.13 0.20 0.29') {
+  const source = safeCell(value)
+  const runs = source.split(/([₦¥€])/)
+  let cursor = x
+  let output = ''
+  for (const run of runs) {
+    if (!run) continue
+    if (run === '₦') {
+      output += `BT /${bold ? 'F2':'F1'} ${size} Tf ${color} rg ${cursor.toFixed(2)} ${y.toFixed(2)} Td (N) Tj ET\n`
+      output += pdfLine(cursor - size * 0.04, y + size * 0.30, cursor + size * 0.70, y + size * 0.30, color)
+      output += pdfLine(cursor - size * 0.04, y + size * 0.53, cursor + size * 0.70, y + size * 0.53, color)
+      cursor += size * 0.72
+      continue
+    }
+    if (run === '¥' || run === '€') {
+      output += `BT /${bold ? 'F2':'F1'} ${size} Tf ${color} rg ${cursor.toFixed(2)} ${y.toFixed(2)} Td (${run === '¥' ? '\\245':'\\200'}) Tj ET\n`
+      cursor += size * 0.62
+      continue
+    }
+    output += `BT /${bold ? 'F2':'F1'} ${size} Tf ${color} rg ${cursor.toFixed(2)} ${y.toFixed(2)} Td (${pdfSafe(run)}) Tj ET\n`
+    cursor += safeCell(run).length * size * 0.50
+  }
+  return output
+}
+
+function pdfRect(x: number, y: number, width: number, height: number, color: string) {
+  return `${color} rg ${x.toFixed(2)} ${y.toFixed(2)} ${width.toFixed(2)} ${height.toFixed(2)} re f\n`
+}
+
+function pdfLine(x1: number, y1: number, x2: number, y2: number, color = '0.84 0.89 0.87') {
+  return `${color} RG 0.6 w ${x1.toFixed(2)} ${y1.toFixed(2)} m ${x2.toFixed(2)} ${y2.toFixed(2)} l S\n`
+}
+
+function humanTitle(value: string) {
+  return value
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/[-_]+/g, ' ')
+    .replace(/\b\w/g, (letter) => letter.toUpperCase())
+}
+
+function fitPdfLines(value: CellValue, width: number, fontSize: number) {
+  const text = safeCell(value).replace(/\s+/g, ' ').trim()
+  if (!text) return ['-']
+  const capacity = Math.max(5, Math.floor((width - 10) / (fontSize * 0.52)))
+  const words = text.split(' ')
+  const lines: string[] = []
+  let current = ''
+  for (const word of words) {
+    const chunks = word.length > capacity
+      ? Array.from({ length:Math.ceil(word.length / capacity) }, (_, index) => word.slice(index * capacity, (index + 1) * capacity))
+      : [word]
+    for (const chunk of chunks) {
+      const next = current ? `${current} ${chunk}`:chunk
+      if (next.length <= capacity) {
+        current = next
+        continue
+      }
+      if (current) lines.push(current)
+      current = chunk
+    }
+  }
+  if (current) lines.push(current)
+  return lines.length ? lines:['-']
+}
+
+function concatBytes(parts: Uint8Array[]) {
+  const output = new Uint8Array(parts.reduce((length, part) => length + part.length, 0))
+  let offset = 0
+  parts.forEach((part) => { output.set(part, offset); offset += part.length })
+  return output
+}
+
+function buildPdf(objects: Array<string | Uint8Array>) {
+  const chunks: Uint8Array[] = [strToU8('%PDF-1.4\n%\xE2\xE3\xCF\xD3\n')]
+  const offsets = [0]
+  let length = chunks[0].length
+  objects.forEach((object, index) => {
+    offsets.push(length)
+    const bytes = typeof object === 'string' ? strToU8(object) : object
+    const chunk = concatBytes([
+      strToU8(`${index + 1} 0 obj\n`),
+      bytes,
+      strToU8('\nendobj\n'),
+    ])
+    chunks.push(chunk)
+    length += chunk.length
+  })
+  const xref = strToU8(`xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.slice(1).map((offset) => `${String(offset).padStart(10, '0')} 00000 n \n`).join('')}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R /Info ${objects.length} 0 R >>\nstartxref\n${length}\n%%EOF`)
+  chunks.push(xref)
+  return concatBytes(chunks)
+}
+
+async function loadPdfLogoObject() {
+  const response = await fetch('/brand/bigsam-logo-pdf.jpg', {
+    credentials:'same-origin',
+    cache:'force-cache',
+  })
+  if (!response.ok) throw new Error('The approved BiGSAM PDF logo could not be loaded.')
+  const logo = new Uint8Array(await response.arrayBuffer())
+  return concatBytes([
+    strToU8(`<< /Type /XObject /Subtype /Image /Width 504 /Height 496 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${logo.length} >>\nstream\n`),
+    logo,
+    strToU8('\nendstream'),
+  ])
+}
+
+export async function createPdfDocument(title: string, rows: Row[], branch: OperatingBranchId) {
   if (!rows.length) throw new Error('There is no data to download.')
+  const headers = Object.keys(rows[0] ?? {})
+  const meta = exportMeta(title, rows, branch)
+  const pageWidth = 842
+  const pageHeight = 595
+  const margin = 30
+  const tableWidth = pageWidth - (margin * 2)
+  const fontSize = headers.length <= 6 ? 7.5:headers.length <= 9 ? 6.25:5.2
+  const lengthWeights = headers.map((header) => {
+    const longest = rows.reduce((length, row) => Math.max(length, safeCell(row[header]).length), header.length)
+    return Math.max(7, Math.min(24, longest))
+  })
+  const weightTotal = lengthWeights.reduce((sum, weight) => sum + weight, 0)
+  const widths = lengthWeights.map((weight) => tableWidth * (weight / weightTotal))
+  const lineHeight = 9
+  const tableTop = 448
+  const tableBottom = 60
+  const headerLines = headers.map((header, index) => fitPdfLines(humanTitle(header).toUpperCase(), widths[index], fontSize))
+  const headerHeight = Math.max(32, 14 + Math.max(...headerLines.map((lines) => lines.length)) * lineHeight)
+  const minimumRowHeight = headers.length <= 6 ? 31:28
+  const rowLayouts = rows.map((row) => {
+    const lines = headers.map((header, index) => fitPdfLines(row[header], widths[index], fontSize))
+    return {
+      lines,
+      height:Math.max(minimumRowHeight, 14 + Math.max(...lines.map((value) => value.length)) * lineHeight),
+    }
+  })
+  type RowLayout = (typeof rowLayouts)[number]
+  const pageRows: RowLayout[][] = []
+  let currentPage: RowLayout[] = []
+  let currentHeight = 0
+  const availableHeight = tableTop - headerHeight - tableBottom
+  rowLayouts.forEach((layout) => {
+    if (currentPage.length > 0 && currentHeight + layout.height > availableHeight) {
+      pageRows.push(currentPage)
+      currentPage = []
+      currentHeight = 0
+    }
+    currentPage.push(layout)
+    currentHeight += layout.height
+  })
+  if (currentPage.length) pageRows.push(currentPage)
+  const objects: Array<string | Uint8Array> = [
+    '',
+    '',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>',
+    await loadPdfLogoObject(),
+    '<< /Type /ExtGState /CA 0.05 /ca 0.05 >>',
+  ]
+  const pageIds: number[] = []
+
+  pageRows.forEach((records, pageIndex) => {
+    let stream = ''
+    stream += pdfRect(0, 0, pageWidth, pageHeight, '1 1 1')
+    // The approved logo is embedded once and drawn on every PDF page as both the
+    // official header mark and a restrained watermark.
+    stream += pdfRect(0, pageHeight - 7, pageWidth, 7, '0.06 0.17 0.27')
+    stream += pdfRect(0, pageHeight - 7, 174, 7, '0.07 0.53 0.42')
+    stream += pdfRect(pageWidth - 126, pageHeight - 88, 126, 81, '0.94 0.98 0.96')
+    stream += pdfRect(0, 0, 74, 40, '0.96 0.98 0.97')
+    stream += 'q /GS1 gs 148 0 0 146 347 218 cm /Logo Do Q\n'
+    stream += pdfRect(margin, 515, tableWidth, 50, '0.06 0.17 0.27')
+    stream += pdfRect(margin, 515, 6, 50, '0.07 0.53 0.42')
+    stream += 'q 40 0 0 39 40 521 cm /Logo Do Q\n'
+    stream += pdfText(companyDocumentInfo.name, margin + 58, 544, 16, true, '1 1 1')
+    stream += pdfText(companyDocumentInfo.tagline.toUpperCase(), margin + 58, 529, 7, true, '0.55 0.92 0.82')
+    stream += pdfText(humanTitle(title), pageWidth - 300, 544, 13, true, '1 1 1')
+    stream += pdfText(`Page ${pageIndex + 1} of ${pageRows.length}`, pageWidth - 300, 529, 7, false, '0.83 0.89 0.93')
+    stream += pdfRect(margin, 463, tableWidth, 38, '0.96 0.98 0.97')
+    stream += pdfText(`Issued by ${meta.branchLabel}`, margin + 12, 486, 8, true)
+    stream += pdfText(meta.address, margin + 12, 473, 6.5, false, '0.39 0.47 0.55')
+    stream += pdfText('OFFICIAL BIGSAM OPERATIONS REPORT', 430, 497, 6, true, '0.07 0.53 0.42')
+    stream += pdfText(`${meta.recordCount} - generated ${meta.generatedAt}`, 430, 486, 7, true)
+    stream += pdfText(`${companyDocumentInfo.email} - ${meta.phone}`, 430, 473, 6.5, false, '0.39 0.47 0.55')
+
+    stream += pdfRect(margin, tableTop - headerHeight, tableWidth, headerHeight, '0.07 0.53 0.42')
+    let x = margin
+    headers.forEach((_header, index) => {
+      headerLines[index].forEach((line, lineIndex) => {
+        stream += pdfText(line, x + 5, tableTop - 13 - (lineIndex * 9), fontSize, true, '1 1 1')
+      })
+      if (index) stream += pdfLine(x, tableTop - headerHeight, x, tableTop, '0.24 0.67 0.58')
+      x += widths[index]
+    })
+
+    let cursorTop = tableTop - headerHeight
+    records.forEach((layout, rowIndex) => {
+      const top = cursorTop
+      const bottom = top - layout.height
+      if (rowIndex % 2) stream += pdfRect(margin, bottom, tableWidth, layout.height, '0.97 0.99 0.98')
+      stream += pdfLine(margin, bottom, margin + tableWidth, bottom)
+      let cellX = margin
+      headers.forEach((_header, columnIndex) => {
+        const lines = layout.lines[columnIndex]
+        lines.forEach((line, lineIndex) => {
+          stream += pdfText(line, cellX + 5, top - 11 - (lineIndex * 9), fontSize, columnIndex === 0)
+        })
+        if (columnIndex) stream += pdfLine(cellX, bottom, cellX, top)
+        cellX += widths[columnIndex]
+      })
+      cursorTop = bottom
+    })
+
+    stream += pdfLine(margin, 47, margin + tableWidth, 47, '0.06 0.17 0.27')
+    stream += pdfText('BiGSAM Global Logistics - secure system-generated document', margin, 31, 6.5, true, '0.31 0.39 0.46')
+    stream += pdfText(`${companyDocumentInfo.website} - ${companyDocumentInfo.companyNumber} - ${companyDocumentInfo.vatNumber}`, 430, 31, 6.5, false, '0.39 0.47 0.55')
+
+    const pageId = objects.length + 1
+    const streamId = pageId + 1
+    pageIds.push(pageId)
+    objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageWidth} ${pageHeight}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> /XObject << /Logo 5 0 R >> /ExtGState << /GS1 6 0 R >> >> /Contents ${streamId} 0 R >>`)
+    objects.push(`<< /Length ${strToU8(stream).length} >>\nstream\n${stream}endstream`)
+  })
+
+  const infoId = objects.length + 1
+  objects[0] = '<< /Type /Catalog /Pages 2 0 R >>'
+  objects[1] = `<< /Type /Pages /Count ${pageIds.length} /Kids [${pageIds.map((id) => `${id} 0 R`).join(' ')}] >>`
+  objects.push(`<< /Title (${pdfSafe(humanTitle(title))}) /Author (${pdfSafe(companyDocumentInfo.name)}) /Creator (BiGSAM Control Centre) /Producer (BiGSAM PDF Export) >>`)
+  if (infoId !== objects.length) throw new Error('The PDF document could not be finalized.')
+  return buildPdf(objects)
+}
+
+export async function exportRecords(
+  format: ExportFormat,
+  filename: string,
+  rows: Row[],
+  branch: BranchId,
+) {
+  if (!rows.length) throw new Error('There is no data to download.')
+  if (branch === 'all') {
+    throw new Error('Select one hub before downloading data.')
+  }
   const cleanName = cleanFilename(filename)
-  const headers = Object.keys(rows[0])
-  if (format === 'csv') {
-    const csv = [headers, ...rows.map((row) => headers.map((header) => safeCell(row[header])))].map((line) => line.map((cell) => `"${String(cell).replaceAll('"', '""')}"`).join(',')).join('\r\n')
-    download(`\ufeff${csv}`, 'text/csv;charset=utf-8', `${cleanName}.csv`)
-  } else if (format === 'excel') {
-    download(createExcelWorkbook(filename, rows), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', `${cleanName}.xlsx`)
+  if (format === 'excel') {
+    download(createExcelWorkbook(filename, rows, branch), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', `${cleanName}.xlsx`)
   } else if (format === 'word') {
-    download(createWordDocument(filename, rows), 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', `${cleanName}.docx`)
-  } else if (format === 'json') {
-    const meta = exportMeta(filename, rows)
-    download(JSON.stringify({ company:companyDocumentInfo.name, issuedBy:meta.branchLabel, address:meta.address, contact:meta.contact, generatedAt:meta.generatedAt, recordCount:rows.length, records:rows }, null, 2), 'application/json', `${cleanName}.json`)
+    download(createWordDocument(filename, rows, branch), 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', `${cleanName}.docx`)
   } else {
-    const printWindow = window.open('', '_blank', 'noopener,noreferrer')
-    if (!printWindow) throw new Error('Allow pop-ups to print or save as PDF.')
-    printWindow.document.write(tableMarkup(filename, rows))
-    printWindow.document.close()
-    printWindow.print()
+    download(await createPdfDocument(filename, rows, branch), 'application/pdf', `${cleanName}.pdf`)
   }
 }

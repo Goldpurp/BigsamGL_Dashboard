@@ -20,7 +20,7 @@ Request:
 
 - Remove `status` from manifest list/detail responses and remove the `status` filter from the simple manifest register.
 - Do not require issue, publish, approval, or cancellation actions for the simple manifest.
-- Keep server-side audit history and sequence-backed `BGL00000001MNF` numbering.
+- Keep server-side audit history and API-generated, non-enumerable `BGL{12 random digits}MNF` numbering.
 - If the backend must retain an internal archive flag, do not expose it as a normal manifest workflow status.
 
 ### 2. Add manifest date and date grouping
@@ -185,7 +185,7 @@ Adding a customer package to a manifest is a new paid shipment sale. Existing in
 
 Request:
 
-- Provide one atomic server operation that validates or creates the customer, reserves the next protected `BGL{number}INV`, creates one paid sales invoice, creates its payment transaction and receipt, and adds the matching manifest line.
+- Provide one atomic server operation that validates or creates the customer, generates a unique protected `BGL{12 random digits}INV`, creates one sales invoice, creates any initial payment transaction and receipt, and optionally adds the matching manifest line.
 - Make the invoice number server-generated, globally unique, monotonic and impossible to update through any invoice or manifest endpoint.
 - Keep the required package description and quantity aligned between the invoice line and manifest package line. Contents are a separate optional field and must not block creation.
 - Set the issue date/time from the server clock. This workflow has no payment terms and is always paid at creation.

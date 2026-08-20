@@ -1,7 +1,19 @@
-import { useQuery } from '@tanstack/react-query'
-import { useCallback, useEffect, useMemo, type ReactNode } from 'react'
-import { ApiProblem, apiClient } from '../lib/api-client'
-import { branchCurrencies, branchIdFromText, branchName, type OperatingBranchId } from '../lib/branch-scope'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { ConfirmDialog } from '../components/ui'
+import { ApiProblem, apiClient, userFacingError } from '../lib/api-client'
+import { createUuid } from '../lib/uuid'
+import { branchCurrencies, branchIdFromText, branchName, resolveScopedBranchName, type OperatingBranchId } from '../lib/branch-scope'
+import { isOpaqueIdentifier, visibleRecordReference } from '../lib/format'
+import { calculatePurchaseSubmissionAmounts } from '../lib/purchase-vat'
+import { reportingPeriodRange, type ReportingPeriod } from '../lib/reporting-period'
+import { suggestedDestinationState } from '../lib/shipment-destination'
+import { normalizeCompanyRole } from '../lib/staff-role'
+import { cargoIssueStateForApi, cargoIssueTypeForApi } from '../lib/cargo-issues'
+import {
+  ACTIVITY_LOG_REFRESH_INTERVAL_MS,
+  preserveUnchangedActivityEvents,
+} from '../lib/activity-log-refresh'
 import type {
   AppNotification,
   AuditEvent,
@@ -39,6 +51,7 @@ import {
   type CustomerShipmentUpdateInput,
   type InvoiceUpdateInput,
   type MoneyRecordResult,
+  type OperationDuplicateReview,
   type OperationsValue,
   type PublishUpdateInput,
   type RecordInflowInput,
@@ -83,9 +96,12 @@ interface ClientApi {
   referralCount?: number
   loyaltyPoints?: number
   lastShipmentAt?: string | null
+  referredByClientId?: string | null
+  referredByName?: string | null
+  referredByClientNumber?: string | null
 }
 
-interface CustomerShipmentApi {
+export interface CustomerShipmentApi {
   id: string
   shipmentNumber: string
   invoiceNumber?: string | null
@@ -107,6 +123,7 @@ interface CustomerShipmentApi {
   originCity: string
   destinationCountryCode: string
   destinationCityOrState: string
+  deliveryCity?: string | null
   deliveryAddress?: string | null
   onwardCarrierName?: string | null
   onwardTrackingReference?: string | null
@@ -118,7 +135,7 @@ interface CustomerShipmentApi {
   pricingMethod: 'Weight' | 'BoxSizesAndItems'
   actualWeightKg?: number | null
   chargeableWeightKg?: number | null
-  movementState: 'New' | 'ReadyForManifest' | 'AssignedToManifest' | 'OnTheWay' | 'Delivered' | 'Cancelled'
+  movementState: 'New' | 'ReadyForManifest' | 'AssignedToManifest' | 'OnTheWay' | 'AvailableForPickup' | 'Delivered' | 'Cancelled'
   paymentState: 'Paid' | 'Partial' | 'Unpaid'
   subtotal: number
   tax: number
@@ -142,6 +159,7 @@ interface CustomerShipmentApi {
     unit: string
     quantity: number
     unitPrice: number
+    discountAmount: number
     lineAmount: number
     actualWeightKg?: number | null
     lengthCm?: number | null
@@ -158,6 +176,7 @@ interface CustomerShipmentApi {
     quantity: number
     unit: string
     unitPrice: number
+    discountAmount: number
     taxRate: number
     lineTotal: number
   }>
@@ -199,11 +218,17 @@ interface ManifestApi {
   id: string
   manifestNumber: string
   rowVersion: number
+  operationalStatus?: 'Pending' | 'Closed'
+  trackingStatus?: 'NotConnected' | 'Connected' | 'InTransit' | 'Delayed' | 'Arrived' | 'Delivered'
   branchId: string
   branch: string
   serviceRouteId?: string | null
   manifestDate: string
   clearedDate?: string | null
+  actualArrivalAt?: string | null
+  arrivalPerformance?: 'Early' | 'On time' | 'Late' | null
+  arrivalVarianceDays?: number | null
+  isArrivalOverdue?: boolean
   method: 'Air' | 'Sea'
   originCountryCode: string
   originCity: string
@@ -261,6 +286,7 @@ interface ServiceRouteApi {
 interface InvoiceApi {
   id: string
   invoiceNumber: string
+  createdAt: string
   customerId: string
   customerName: string
   type: 'Sales' | 'CreditNote'
@@ -293,7 +319,7 @@ interface InvoiceApi {
     destinationCountryCode?: string | null
     deliveryAddress?: string | null
   } | null
-  lines?: Array<{ id: string; description: string; quantity: number; unit: string; unitPrice: number; taxRate: number; lineTotal: number }>
+  lines?: Array<{ id: string; description: string; quantity: number; unit: string; unitPrice: number; discountAmount: number; taxRate: number; lineTotal: number }>
 }
 
 type ApiPaymentMethod = 'Cash' | 'Card' | 'BankTransfer' | 'Wallet' | 'Other'
@@ -313,6 +339,7 @@ interface TransactionApi {
   settlementAccountCode: string
   externalReference: string
   occurredAt: string
+  createdAt: string
   branchCode: string
   freightClassification: 'Air' | 'Sea' | 'Other'
 }
@@ -333,6 +360,7 @@ interface ReceiptApi {
   method: ApiPaymentMethod
   paymentReference: string
   issuedAt: string
+  createdAt: string
   invoiceNumber?: string | null
   invoiceTotal?: number | null
   invoiceBalanceAfter?: number | null
@@ -393,7 +421,7 @@ interface PickupApi {
   city: string
   scheduledAt: string
   timeZone: string
-  goodsType: 'Fragile' | 'NonFragile'
+  goodsType: 'Fragile' | 'NonFragile' | 'Mixed'
   contents?: string | null
   handlingNote?: string | null
   expectedPieceCount?: number | null
@@ -419,12 +447,21 @@ interface StaffApi {
   accountStatus: 'Active' | 'Suspended' | 'Disabled' | 'PendingVerification'
   employeeNumber: string
   jobTitle: string
-  department: string
   branchCode: string
   hireDate: string
   staffStatus: string
   statusReason?: string | null
   archivedAt?: string | null
+}
+
+interface AuditStaffIdentity {
+  userId: string
+  employeeNumber: string
+  fullName: string
+  role: string
+  accountStatus: string
+  jobTitle: string
+  branchCode: string
 }
 
 interface NotificationApi {
@@ -433,6 +470,7 @@ interface NotificationApi {
   message: string
   category: string
   actionPath?: string | null
+  path?: string | null
   isUrgent: boolean
   readAt?: string | null
   createdAt: string
@@ -441,12 +479,29 @@ interface NotificationApi {
 interface AuditApi {
   id: string
   actorId: string
-  actorName?: string | null
-  action: string
-  entityType: string
-  entityId: string
-  createdAt: string
-  metadata?: string | null
+  actorName: string
+  actorRole: string
+  isAutomated: boolean
+  category: AuditEvent['category']
+  title: string
+  description: string
+  occurredAt: string
+  branchCode: string
+  recordType: string
+  recordReference?: string | null
+  clientNumber?: string | null
+  clientName?: string | null
+  clientEmail?: string | null
+  clientPhone?: string | null
+  amount?: number | null
+  currency?: string | null
+  result: 'Success' | 'Failed'
+  device: string
+  ipAddress?: string | null
+  location?: string | null
+  isNewDevice: boolean
+  integrityValid: boolean
+  details: Record<string, string>
 }
 
 interface CargoIssueApi {
@@ -506,6 +561,17 @@ interface OperationsSnapshot {
   cargoIssues: CargoIssue[]
   shipments: Shipment[]
   legacyImportBatches: LegacyImportBatch[]
+  loadWarnings: SnapshotLoadWarning[]
+}
+
+export interface SnapshotLoadWarning {
+  source: string
+  message: string
+}
+
+export interface SnapshotSourceResult<T> {
+  value: T
+  warning?: SnapshotLoadWarning
 }
 
 const emptySnapshot: OperationsSnapshot = {
@@ -525,10 +591,12 @@ const emptySnapshot: OperationsSnapshot = {
   cargoIssues: [],
   shipments: [],
   legacyImportBatches: [],
+  loadWarnings: [],
 }
 
-function pageItems<T>(value: Paged<T> | T[]): T[] {
-  return Array.isArray(value) ? value : value.items
+function pageItems<T>(value: Paged<T> | T[] | null | undefined): T[] {
+  if (Array.isArray(value)) return value
+  return value && Array.isArray(value.items) ? value.items : []
 }
 
 function initials(name: string) {
@@ -581,6 +649,7 @@ function shipmentStatus(value: CustomerShipmentApi['movementState']): CustomerSh
   if (value === 'ReadyForManifest') return 'Ready to send'
   if (value === 'AssignedToManifest') return 'At hub'
   if (value === 'OnTheWay') return 'On the way'
+  if (value === 'AvailableForPickup') return 'Arrived'
   if (value === 'Delivered') return 'Delivered'
   if (value === 'Cancelled') return 'Cancelled'
   return 'New'
@@ -598,7 +667,8 @@ function formatShipmentDestination(city: string | null | undefined, countryCode:
   originCity?: string) {
   const code = countryCode.trim().toUpperCase()
   const country = code ? countryName(code) : ''
-  const supplied = city?.trim() ?? ''
+  const rawSupplied = city?.trim() ?? ''
+  const supplied = suggestedDestinationState(rawSupplied) || rawSupplied
   const repeatsOrigin = Boolean(originCity && supplied &&
     supplied.localeCompare(originCity, undefined, { sensitivity:'accent' }) === 0)
   const destinationCity = !supplied || repeatsOrigin
@@ -609,7 +679,7 @@ function formatShipmentDestination(city: string | null | undefined, countryCode:
   return `${destinationCity}, ${country}`
 }
 
-function mapCustomerShipment(value: CustomerShipmentApi): CustomerShipment {
+export function mapCustomerShipment(value: CustomerShipmentApi): CustomerShipment {
   const pricingMethod = value.pricingMethod === 'BoxSizesAndItems'
     ? 'Box sizes and items'
     : 'Weight'
@@ -623,6 +693,7 @@ function mapCustomerShipment(value: CustomerShipmentApi): CustomerShipment {
     volumetricWeightKg:item.volumetricWeightKg ?? 0,
     chargeableWeightKg:item.chargeableWeightKg ?? item.quantity,
     quantity:item.itemQuantity ?? 1,
+    discountAmount:item.discountAmount || undefined,
   }))
   if (value.method === 'Air' && mappedAirPackages.length === 0 && value.pieceCount > 0) {
     mappedAirPackages.push({
@@ -635,6 +706,7 @@ function mapCustomerShipment(value: CustomerShipmentApi): CustomerShipment {
       volumetricWeightKg:0,
       chargeableWeightKg:value.chargeableWeightKg ?? value.actualWeightKg ?? 0,
       quantity:value.pieceCount,
+      discountAmount:0,
     })
   }
   const mappedSeaEntries = value.method === 'Sea'
@@ -646,6 +718,8 @@ function mapCustomerShipment(value: CustomerShipmentApi): CustomerShipment {
       amount:item.unitPrice,
       description:item.description || undefined,
       cataloguePriceId:item.cataloguePriceId ?? undefined,
+      discountAmount:item.discountAmount || undefined,
+      chargeType:item.type === 'CatalogueBox' ? 'BoxSize' as const : 'Item' as const,
     }))
     : []
   const mappedExtraCharges = value.pricing.filter((item) =>
@@ -655,6 +729,7 @@ function mapCustomerShipment(value: CustomerShipmentApi): CustomerShipment {
       description:item.description,
       quantity:item.itemQuantity || Math.max(1, Math.trunc(item.quantity)),
       unitPrice:item.unitPrice,
+      discountAmount:item.discountAmount || undefined,
     }))
   const appliedBasePrice = value.method === 'Air'
     ? value.pricing.find((item) =>
@@ -684,6 +759,7 @@ function mapCustomerShipment(value: CustomerShipmentApi): CustomerShipment {
     status:shipmentStatus(value.movementState),
     departure:'Awaiting manifest',
     branch:branchName((branchIdFromText(value.branch) ?? 'manchester') as OperatingBranchId),
+    createdTimestamp:value.createdAt,
     createdAt:dateLabel(value.createdAt, true),
     lastUpdate:dateLabel(value.lastModifiedAt ?? value.createdAt, true),
     description:value.description,
@@ -711,6 +787,7 @@ function mapCustomerShipment(value: CustomerShipmentApi): CustomerShipment {
     paymentMethod:value.paymentMethod ? paymentMethod(value.paymentMethod) : undefined,
     city:formatShipmentDestination(value.destinationCityOrState,
       value.destinationCountryCode, value.originCity),
+    deliveryCity:value.deliveryCity ?? undefined,
     deliveryAddress:value.deliveryAddress ?? undefined,
     onwardCarrierName:value.onwardCarrierName ?? undefined,
     onwardTrackingReference:value.onwardTrackingReference ?? undefined,
@@ -757,6 +834,8 @@ function mapManifest(value: ManifestApi): Manifest {
   return {
     id:value.id,
     rowVersion:value.rowVersion,
+    operationalStatus:value.operationalStatus ?? 'Pending',
+    trackingStatus:value.trackingStatus ?? 'NotConnected',
     serviceRouteId:value.serviceRouteId ?? undefined,
     batchId:value.id,
     batchCode:value.manifestNumber,
@@ -765,6 +844,10 @@ function mapManifest(value: ManifestApi): Manifest {
     shipmentBookingId:'',
     manifestDate:dateInput(value.manifestDate),
     clearedDate:value.clearedDate ? dateInput(value.clearedDate) : undefined,
+    actualArrivalAt:value.actualArrivalAt ?? undefined,
+    arrivalPerformance:value.arrivalPerformance ?? undefined,
+    arrivalVarianceDays:value.arrivalVarianceDays ?? undefined,
+    isArrivalOverdue:value.isArrivalOverdue ?? false,
     mode:value.method,
     containerName:value.carrierName ?? undefined,
     containerNumber:value.method === 'Sea'
@@ -850,6 +933,7 @@ function mapInvoice(value: InvoiceApi): Invoice {
         : value.paymentStatus === 'Overdue' ? 'Overdue' : 'Unpaid'
   return {
     id:value.invoiceNumber,
+    createdAt:value.createdAt,
     customerId:value.customerId,
     customer:value.customerName,
     invoiceType:type,
@@ -886,6 +970,7 @@ function mapInvoice(value: InvoiceApi): Invoice {
       quantity:line.quantity,
       unit:line.unit || 'item',
       unitPrice:line.unitPrice,
+      discountAmount:line.discountAmount || undefined,
       vatRate:line.taxRate,
     })),
   }
@@ -914,6 +999,7 @@ function mapTransaction(value: TransactionApi): FinancialTransaction {
     reference:value.externalReference,
     counterparty:value.counterpartyName,
     branch:branchFromCode(value.branchCode),
+    createdAt:value.createdAt,
     occurredAt:dateLabel(value.occurredAt, true),
     status:value.status === 'Reversed' ? 'Reversed' : 'Cleared',
     createdBy:'Recorded by API',
@@ -923,7 +1009,7 @@ function mapTransaction(value: TransactionApi): FinancialTransaction {
 }
 
 function mapReceipt(value: ReceiptApi, invoices: Invoice[], shipments: CustomerShipment[],
-  customers: Customer[]): Receipt {
+  customers: Customer[], selectedBranch: OperatingBranchId): Receipt {
   const invoice = invoices.find((item) => item.id === value.invoiceNumber)
   const shipment = shipments.find((item) => item.id === value.invoiceNumber)
   const customer = customers.find((item) => item.id === invoice?.customerId)
@@ -954,6 +1040,7 @@ function mapReceipt(value: ReceiptApi, invoices: Invoice[], shipments: CustomerS
   }, new Map<string,number>())].map(([entry,quantity]) => `${entry}: ${quantity}`).join(' · ')
   return {
     receiptNumber:value.documentNumber,
+    createdAt:value.createdAt,
     invoiceId:invoice?.id ?? value.invoiceNumber ?? '',
     transactionId:value.transactionNumber,
     customerId:invoice?.customerId ?? '',
@@ -971,7 +1058,10 @@ function mapReceipt(value: ReceiptApi, invoices: Invoice[], shipments: CustomerS
     settlementAccount:value.method === 'Cash' ? '1000' : value.method === 'Card' ? '1020' : '1010',
     issuedAt:dateLabel(value.issuedAt, true),
     issuedBy:'Recorded by API',
-    branch:invoice?.issuerBranch ?? 'Active branch',
+    // The receipt endpoint is already strictly scoped by the active hub. Direct
+    // inflow receipts may not have an invoice, so retain that authoritative hub
+    // instead of an unfilterable display placeholder.
+    branch:resolveScopedBranchName(invoice?.issuerBranch, selectedBranch),
     status:value.status,
     invoiceTotal:value.invoiceTotal ?? invoice?.amount,
     paidToDate:invoice ? Math.max(0, invoice.amount - invoice.balance - (invoice.creditApplied ?? 0)) : undefined,
@@ -1030,7 +1120,8 @@ function mapPrice(value: ShippingPriceApi): ServicePriceItem {
 function mapPickup(value: PickupApi): PickupBooking {
   const date = new Date(value.scheduledAt)
   return {
-    id:value.id,
+    id:value.pickupNumber || visibleRecordReference(value.id, 'Pickup'),
+    apiId:value.id,
     rowVersion:value.rowVersion,
     customerId:value.clientId ?? undefined,
     clientName:value.name,
@@ -1038,7 +1129,7 @@ function mapPickup(value: PickupApi): PickupBooking {
     clientEmail:value.email ?? '',
     pickupAddress:value.address,
     city:value.city,
-    itemType:value.goodsType === 'Fragile' ? 'Fragile' : 'Non-fragile',
+    itemType:value.goodsType === 'Fragile' ? 'Fragile' : value.goodsType === 'Mixed' ? 'Mixed' : 'Non-fragile',
     contents:value.contents ?? 'Not specified',
     itemNotes:value.handlingNote ?? undefined,
     pickupDate:Number.isNaN(date.getTime()) ? value.scheduledAt.slice(0, 10) : date.toISOString().slice(0, 10),
@@ -1048,8 +1139,7 @@ function mapPickup(value: PickupApi): PickupBooking {
     currency:value.currency,
     paymentMethod:paymentMethod(value.paymentMethod),
     paymentStatus:value.paymentState === 'PartPaid' ? 'Part paid' : value.paymentState,
-    status:value.state === 'DriverAssigned' ? 'Driver assigned' : value.state,
-    assignedDriver:value.assignedTeam ?? undefined,
+    status:value.state === 'DriverAssigned' ? 'Booked' : value.state,
     createdAt:dateLabel(value.createdAt, true),
     createdBy:'Recorded by API',
     updatedAt:value.lastModifiedAt ? dateLabel(value.lastModifiedAt, true) : undefined,
@@ -1067,8 +1157,8 @@ function mapStaff(value: StaffApi): StaffMember {
     name:value.fullName,
     email:value.email,
     initials:initials(value.fullName),
-    role:value.role,
-    department:value.department,
+    role:normalizeCompanyRole(value.role),
+    jobTitle:value.jobTitle,
     branch:branchFromCode(value.branchCode),
     status:value.staffStatus === 'Remote' ? 'Remote' : value.staffStatus === 'Active' ? 'Working' : 'Offline',
     accountStatus,
@@ -1093,22 +1183,65 @@ function mapNotification(value: NotificationApi): AppNotification {
     createdAt:dateLabel(value.createdAt, true),
     read:Boolean(value.readAt),
     urgent:value.isUrgent,
-    path:value.actionPath || '/notifications',
+    path:value.actionPath || value.path || '/notifications',
   }
 }
 
-function mapAudit(value: AuditApi): AuditEvent {
-  const actor = value.actorName || value.actorId || 'System'
+function companyAdministratorName(staffRows: AuditStaffIdentity[]) {
+  const administrators = staffRows.filter((staff) =>
+    /^(superadmin|admin)$/i.test(staff.role) && staff.accountStatus === 'Active')
+  return administrators.find((staff) => /system administrator/i.test(staff.jobTitle))?.fullName
+    ?? administrators.find((staff) => staff.branchCode.toUpperCase() === 'GLOBAL')?.fullName
+    ?? administrators[0]?.fullName
+    ?? 'BiGSAM Administrator'
+}
+
+function resolvedStaffName(value: string | null | undefined, staffRows: AuditStaffIdentity[]) {
+  const clean = String(value ?? '').trim()
+  if (!clean) return undefined
+  const match = staffRows.find((staff) => staff.userId === clean || staff.employeeNumber === clean)
+  if (match) return match.fullName
+  if (clean.toLowerCase() === 'system') return 'System service'
+  return isOpaqueIdentifier(clean) ? undefined : clean
+}
+
+function mapAudit(value: AuditApi, staffRows: AuditStaffIdentity[]): AuditEvent {
+  const isAutomated = value.isAutomated === true || value.actorId?.toLowerCase() === 'system'
+  const suppliedActor = resolvedStaffName(value.actorName, staffRows)
+  const actor = suppliedActor
+    ?? (isAutomated ? companyAdministratorName(staffRows) : resolvedStaffName(value.actorId, staffRows))
+    ?? 'Authorised staff member'
+  const recordName = value.recordReference?.trim() || undefined
   return {
     id:value.id,
     actor,
     initials:initials(actor),
-    action:value.action,
-    entity:value.entityType,
-    entityId:value.entityId,
-    location:value.metadata || 'Protected API session',
-    timestamp:dateLabel(value.createdAt, true),
-    tone:value.action.toLowerCase().includes('delete') || value.action.toLowerCase().includes('void') ? 'red' : 'green',
+    actorRole:isAutomated ? 'Automatic system action' : normalizeCompanyRole(value.actorRole),
+    isAutomated,
+    action:value.title,
+    summary:value.description,
+    entity:value.recordType,
+    entityId:value.recordReference ?? value.id,
+    recordName,
+    location:value.location || value.branchCode,
+    timestamp:dateLabel(value.occurredAt, true),
+    occurredAt:value.occurredAt,
+    result:value.result,
+    tone:value.result === 'Failed' ? 'red' : value.category === 'Finance' ? 'violet' : value.category === 'Login' ? 'blue' : 'green',
+    category:value.category,
+    description:value.description,
+    recordType:value.recordType,
+    clientNumber:value.clientNumber ?? undefined,
+    clientName:value.clientName ?? undefined,
+    clientEmail:value.clientEmail ?? undefined,
+    clientPhone:value.clientPhone ?? undefined,
+    amount:value.amount ?? undefined,
+    currency:value.currency ?? undefined,
+    device:value.device,
+    ipAddress:value.ipAddress ?? undefined,
+    isNewDevice:value.isNewDevice,
+    integrityValid:value.integrityValid,
+    details:value.details,
   }
 }
 
@@ -1118,13 +1251,15 @@ function mapIssue(value: CargoIssueApi, shipments: CustomerShipment[], manifests
   const status: CargoIssue['status'] = value.state === 'Resolved'
     ? 'Resolved' : value.state === 'Investigating' || value.state === 'OnHold' ? 'Searching' : 'Open'
   const typeMap: Record<string, CargoIssue['type']> = {
-    PieceMismatch:'Piece mismatch',
+    MissingPieces:'Piece mismatch',
+    ExtraPieces:'Piece mismatch',
     ClientItemMismatch:'Client item mismatch',
     PhysicalMisplacement:'Physical misplacement',
     Damage:'Damage',
   }
   return {
-    id:value.id,
+    id:value.issueNumber || visibleRecordReference(value.id, 'Item case'),
+    apiId:value.id,
     rowVersion:value.rowVersion,
     type:typeMap[value.type] ?? 'Physical misplacement',
     status,
@@ -1148,12 +1283,12 @@ function mapIssue(value: CargoIssueApi, shipments: CustomerShipment[], manifests
   }
 }
 
-function mapLegacyImportBatch(value: LegacyImportBatchApi): LegacyImportBatch {
+function mapLegacyImportBatch(value: LegacyImportBatchApi, staffRows: StaffApi[]): LegacyImportBatch {
   return {
-    id:value.id,
+    id:visibleRecordReference(value.id, 'Import batch'),
     fileName:value.fileName,
     importedAt:dateLabel(value.committedAt ?? value.createdAt, true),
-    importedBy:value.importedBy,
+    importedBy:resolvedStaffName(value.importedBy, staffRows) ?? 'Import administrator',
     totalRows:value.totalRows,
     createdClients:value.createdClients,
     createdInvoices:value.createdInvoices + value.createdCargo,
@@ -1184,8 +1319,8 @@ function mapShipmentFromManifest(value: Manifest): Shipment {
 
 function quotationFromApi(value: JsonRecord, customers: Customer[],
   serviceRoutes: ServiceRouteOption[]): Quotation {
-  const id = String(value.quoteNumber ?? value.id ?? '')
   const apiId = String(value.id ?? '')
+  const id = String(value.quoteNumber ?? visibleRecordReference(apiId, 'Quotation'))
   const customerId = String(value.customerId ?? '')
   const customer = customers.find((item) => item.id === customerId)
   const customerName = String(value.customerName ?? value.contactName ?? customer?.name ?? 'Client')
@@ -1206,15 +1341,30 @@ function quotationFromApi(value: JsonRecord, customers: Customer[],
     description:String(value.cargoDescription ?? 'Customer shipment'),
     quantity:1,
     unitPrice:amount,
+    discountAmount:0,
   }]
-  if (Array.isArray(value.lines) && value.lines.length) {
-    lines = value.lines.map((item, index) => {
+  const structuredLines = Array.isArray(value.lines) ? value.lines : []
+  const hasStructuredLines = structuredLines.length > 0
+  if (hasStructuredLines) {
+    lines = structuredLines.map((item, index) => {
       const line = item as JsonRecord
+      const entryKind = String(line.entryKind ?? '')
+      const seaSize = String(line.seaSize ?? '')
       return {
         id:`${id}-${index + 1}`,
         description:String(line.description ?? 'Customer shipment'),
+        entryKind:entryKind ? entryKind as Quotation['lines'][number]['entryKind'] : undefined,
         quantity:Number(line.quantity ?? 0),
         unitPrice:Number(line.unitPrice ?? 0),
+        discountAmount:Number(line.discountAmount ?? 0),
+        seaSize:seaSize ? seaSize as Quotation['lines'][number]['seaSize'] : undefined,
+        actualWeightKg:line.actualWeightKg == null ? undefined : Number(line.actualWeightKg),
+        lengthCm:line.lengthCm == null ? undefined : Number(line.lengthCm),
+        widthCm:line.widthCm == null ? undefined : Number(line.widthCm),
+        heightCm:line.heightCm == null ? undefined : Number(line.heightCm),
+        volumetricWeightKg:line.volumetricWeightKg == null ? undefined : Number(line.volumetricWeightKg),
+        chargeableWeightKg:line.chargeableWeightKg == null ? undefined : Number(line.chargeableWeightKg),
+        chargeableQuantity:line.chargeableQuantity == null ? undefined : Number(line.chargeableQuantity),
       }
     })
   }
@@ -1222,16 +1372,20 @@ function quotationFromApi(value: JsonRecord, customers: Customer[],
     const snapshot = JSON.parse(String(value.cargoDescription ?? '')) as {
       route?:string
       note?:string
-      lines?:Array<{ description?:string; quantity?:number; unitPrice?:number }>
+      lines?:Array<{ description?:string; quantity?:number; unitPrice?:number; discountAmount?:number }>
     }
     route = snapshot.route || route
     note = snapshot.note || ''
-    if (snapshot.lines?.length) {
+    // CargoDescription contains the legacy quotation snapshot. Modern API
+    // responses expose richer structured lines (package measurements, Sea
+    // entry type and discounts), so the fallback must never overwrite them.
+    if (!hasStructuredLines && snapshot.lines?.length) {
       lines = snapshot.lines.map((line, index) => ({
         id:`${id}-${index + 1}`,
         description:line.description || 'Customer shipment',
         quantity:Number(line.quantity || 0),
         unitPrice:Number(line.unitPrice || 0),
+        discountAmount:Number(line.discountAmount || 0),
       }))
     }
   } catch { /* Older quotation descriptions are plain text. */ }
@@ -1239,6 +1393,7 @@ function quotationFromApi(value: JsonRecord, customers: Customer[],
     id,
     apiId,
     rowVersion:Number(value.rowVersion ?? 1),
+    createdAt:typeof value.createdAt === 'string' ? value.createdAt : undefined,
     customerId,
     customerName,
     branch,
@@ -1252,6 +1407,10 @@ function quotationFromApi(value: JsonRecord, customers: Customer[],
     status,
     createdBy:'Sales team',
     note,
+    goodsType:String(value.goodsType ?? '') === 'NonFragile' ? 'Non-fragile'
+      : ['Fragile','Non-fragile','Mixed'].includes(String(value.goodsType ?? ''))
+        ? String(value.goodsType) as Quotation['goodsType'] : undefined,
+    contents:String(value.contents ?? '') || undefined,
     lines,
     subtotal:Number(value.subtotal ?? amount + Number(value.discountAmount ?? 0)),
     discountAmount:Number(value.discountAmount ?? 0),
@@ -1260,13 +1419,160 @@ function quotationFromApi(value: JsonRecord, customers: Customer[],
   }
 }
 
-function optional<T>(path: string, _fallback: T): Promise<T> {
-  return apiClient.request<T>(path)
+async function optional<T>(path: string, fallback: T, init: RequestInit = {}): Promise<T> {
+  try {
+    return await apiClient.request<T>(path, init)
+  } catch (error) {
+    // Permission-gated calls are skipped before they reach this helper. A 403
+    // here therefore means the UI and API disagree and must never be rendered
+    // as a misleading empty list for one staff login.
+    if (error instanceof ApiProblem && error.problem.status === 404) {
+      return fallback
+    }
+    throw error
+  }
 }
 
-async function loadOperationsSnapshot(permissions: string[]): Promise<OperationsSnapshot> {
+/**
+ * The operations workspace combines independent business ledgers. A failure in
+ * one secondary feed must be reported, but must never erase successful sales,
+ * shipment, finance, or customer responses from the same refresh.
+ */
+export async function loadSnapshotSource<T>(
+  source: string,
+  load: () => Promise<T>,
+  fallback: T,
+): Promise<SnapshotSourceResult<T>> {
+  try {
+    return { value:await load() }
+  } catch (error) {
+    return {
+      value:fallback,
+      warning:{ source, message:userFacingError(error) },
+    }
+  }
+}
+
+/**
+ * A permanent ledger must remain readable when one historical row contains
+ * legacy or partially migrated data. Invalid rows are isolated and reported;
+ * every valid row from the same source is retained.
+ */
+export function mapSnapshotRecords<T, U>(
+  source: string,
+  values: readonly T[],
+  mapper: (value: T, index: number) => U,
+  warnings: SnapshotLoadWarning[],
+): U[] {
+  const mapped: U[] = []
+  let skipped = 0
+  let firstError: unknown
+
+  values.forEach((value, index) => {
+    try {
+      mapped.push(mapper(value, index))
+    } catch (error) {
+      skipped += 1
+      firstError ??= error
+    }
+  })
+
+  if (skipped > 0) {
+    warnings.push({
+      source,
+      message:`${skipped} historical ${skipped === 1 ? 'record was' : 'records were'} skipped because ${userFacingError(firstError)}`,
+    })
+  }
+
+  return mapped
+}
+
+/**
+ * Sales documents are permanent ledgers, so their shared store must load every
+ * page and must not inherit the dashboard's reporting-period filter.
+ */
+export async function loadAllPaged<T>(path: string, init: RequestInit = {}): Promise<Paged<T>> {
+  const pageSize = 200
+  const pagePath = (page: number) =>
+    `${path}${path.includes('?') ? '&' : '?'}page=${page}&pageSize=${pageSize}&includeTotal=true`
+  const first = await optional<Paged<T> | T[]>(pagePath(1), { items:[] }, init)
+  if (Array.isArray(first)) return { items:first, page:1, pageSize:first.length, hasNext:false }
+
+  if (!first || !Array.isArray(first.items)) {
+    throw new Error(`The ${path} endpoint returned an invalid paged response.`)
+  }
+
+  const items = [...first.items]
+  let currentPage = first.page ?? 1
+  let hasNext = first.hasNext ?? first.hasNextPage ??
+    (first.totalPages != null && currentPage < first.totalPages)
+
+  while (hasNext) {
+    currentPage += 1
+    const next = await optional<Paged<T> | T[]>(pagePath(currentPage), { items:[] }, init)
+    const nextItems = pageItems(next)
+    if (nextItems.length === 0) break
+    items.push(...nextItems)
+    if (Array.isArray(next)) break
+    hasNext = next.hasNext ?? next.hasNextPage ??
+      (next.totalPages != null && currentPage < next.totalPages)
+  }
+
+  return {
+    ...first,
+    items,
+    page:1,
+    pageSize:items.length,
+    hasNext:false,
+    hasNextPage:false,
+  }
+}
+
+function auditStaffIdentities(staffMembers: StaffMember[]): AuditStaffIdentity[] {
+  return staffMembers.map((staff) => ({
+    userId:staff.apiUserId ?? '',
+    employeeNumber:staff.employeeNumber ?? staff.id,
+    fullName:staff.name,
+    role:staff.role,
+    accountStatus:staff.accountStatus,
+    jobTitle:staff.jobTitle,
+    branchCode:staff.branch,
+  }))
+}
+
+async function loadActivityLog(
+  selectedPeriod: ReportingPeriod,
+  staffMembers: StaffMember[],
+  signal: AbortSignal,
+): Promise<AuditEvent[]> {
+  const range = reportingPeriodRange(selectedPeriod)
+  const instantRange = `from=${encodeURIComponent(range.fromIso)}&to=${encodeURIComponent(range.toIso)}`
+  const page = await optional<Paged<AuditApi>>(
+    `/api/audit/business-activity?pageSize=100&${instantRange}`,
+    { items:[] },
+    { signal },
+  )
+  const staffRows = auditStaffIdentities(staffMembers)
+  return pageItems(page).map((value) => mapAudit(value, staffRows))
+}
+
+async function loadOperationsSnapshot(
+  permissions: string[],
+  selectedPeriod: ReportingPeriod,
+  selectedBranch: OperatingBranchId,
+): Promise<OperationsSnapshot> {
   const can = (...claims: string[]) => claims.some((claim) => permissions.includes(claim))
-  const branches = await optional<BranchApi[]>('/api/operations/branches', [])
+  const range = reportingPeriodRange(selectedPeriod)
+  const dayRange = `from=${encodeURIComponent(range.fromDate)}&to=${encodeURIComponent(range.toDate)}`
+  const instantRange = `from=${encodeURIComponent(range.fromIso)}&to=${encodeURIComponent(range.toIso)}`
+  const loadWarnings: SnapshotLoadWarning[] = []
+  const load = async <T,>(source: string, request: () => Promise<T>, fallback: T): Promise<T> => {
+    const result = await loadSnapshotSource(source, request, fallback)
+    if (result.warning) loadWarnings.push(result.warning)
+    return result.value
+  }
+  const branches = await load('Branches',
+    () => optional<BranchApi[]>('/api/operations/branches', []), [])
   const branchById = new Map(branches.map((value) => [value.id, value]))
   const [
     shipmentPage,
@@ -1285,27 +1591,58 @@ async function loadOperationsSnapshot(permissions: string[]): Promise<Operations
     issuePage,
     legacyImportPage,
   ] = await Promise.all([
-    can('shipment:read') ? optional<Paged<CustomerShipmentApi>>('/api/customer-shipments?pageSize=100', { items:[] }) : { items:[] },
-    can('client:read') ? optional<Paged<ClientApi>>('/api/clients?pageSize=100', { items:[] }) : { items:[] },
-    can('manifest:read') ? optional<Paged<ManifestApi>>('/api/operations/manifests?includeLines=true&pageSize=100', { items:[] }) : { items:[] },
-    can('finance:read', 'sales:read') ? optional<Paged<InvoiceApi> | InvoiceApi[]>('/api/finance/invoices?paged=true&pageSize=100', { items:[] }) : { items:[] },
-    can('sales:read') ? optional<Paged<JsonRecord>>('/api/sales/quotations?pageSize=100&includeTotal=true', { items:[] }) : { items:[] },
-    can('finance:read') ? optional<Paged<TransactionApi>>('/api/finance/transactions?pageSize=100&includeTotal=true', { items:[] }) : { items:[] },
-    can('receipt:read', 'finance:read', 'sales:read') ? optional<Paged<ReceiptApi>>('/api/finance/receipts?pageSize=100&includeTotal=true', { items:[] }) : { items:[] },
-    can('sales:read', 'price:manage') ? optional<Paged<ShippingPriceApi>>('/api/pricing?pageSize=100', { items:[] }) : { items:[] },
-    can('manifest:read', 'price:manage') ? optional<Paged<ServiceRouteApi>>('/api/service-routes?pageSize=200', { items:[] }) : { items:[] },
-    can('schedule:read', 'pickup:manage') ? optional<Paged<PickupApi>>('/api/schedule/pickups?pageSize=100', { items:[] }) : { items:[] },
-    can('staff:read', 'staff:manage') ? optional<StaffApi[]>('/api/admin/staff', []) : [],
-    can('notification:read') ? optional<Paged<NotificationApi>>('/api/notifications?pageSize=100', { items:[] }) : { items:[] },
-    can('audit:read') ? optional<Paged<AuditApi>>('/api/audit?pageSize=100', { items:[] }) : { items:[] },
-    can('cargo-issue:manage') ? optional<Paged<CargoIssueApi>>('/api/operations/item-issues?pageSize=100', { items:[] }) : { items:[] },
-    can('import:manage') ? optional<Paged<LegacyImportBatchApi>>('/api/imports?pageSize=100&includeTotal=true', { items:[] }) : { items:[] },
+    can('shipment:read') ? load('Shipments',
+      () => loadAllPaged<CustomerShipmentApi>('/api/customer-shipments'),
+      { items:[] }) : { items:[] },
+    can('client:read') ? load('Customers',
+      () => loadAllPaged<ClientApi>('/api/clients'),
+      { items:[] }) : { items:[] },
+    can('manifest:read') ? load('Manifests',
+      () => loadAllPaged<ManifestApi>('/api/operations/manifests?includeLines=true'),
+      { items:[] }) : { items:[] },
+    can('finance:read', 'sales:read') ? load('Sales invoices',
+      () => loadAllPaged<InvoiceApi>('/api/finance/invoices?paged=true'),
+      { items:[] }) : { items:[] },
+    can('sales:read') ? load('Sales quotations',
+      () => loadAllPaged<JsonRecord>('/api/sales/quotations'),
+      { items:[] }) : { items:[] },
+    can('finance:read') ? load('Financial transactions',
+      () => loadAllPaged<TransactionApi>('/api/finance/transactions'),
+      { items:[] }) : { items:[] },
+    can('receipt:read', 'finance:read', 'sales:read') ? load('Sales receipts',
+      () => loadAllPaged<ReceiptApi>('/api/finance/receipts'),
+      { items:[] }) : { items:[] },
+    can('sales:read', 'price:manage') ? load('Shipping prices',
+      () => loadAllPaged<ShippingPriceApi>('/api/pricing'),
+      { items:[] }) : { items:[] },
+    can('manifest:read', 'price:manage') ? load('Service routes',
+      () => loadAllPaged<ServiceRouteApi>('/api/service-routes'),
+      { items:[] }) : { items:[] },
+    can('schedule:read', 'pickup:manage') ? load('Pickup bookings',
+      () => optional<Paged<PickupApi>>(`/api/schedule/pickups?pageSize=100&${dayRange}`, { items:[] }),
+      { items:[] }) : { items:[] },
+    can('staff:read', 'staff:manage') ? load('Staff directory',
+      () => optional<StaffApi[]>('/api/admin/staff', []), []) : [],
+    can('notification:read') ? load('Notifications',
+      () => optional<Paged<NotificationApi>>('/api/notifications?pageSize=100', { items:[] }),
+      { items:[] }) : { items:[] },
+    can('audit:read') ? load('Activity log',
+      () => optional<Paged<AuditApi>>(`/api/audit/business-activity?pageSize=100&${instantRange}`, { items:[] }),
+      { items:[] }) : { items:[] },
+    can('cargo-issue:manage') ? load('Cargo issues',
+      () => loadAllPaged<CargoIssueApi>('/api/operations/item-issues'),
+      { items:[] }) : { items:[] },
+    can('import:manage') ? load('Legacy imports',
+      () => loadAllPaged<LegacyImportBatchApi>('/api/imports'),
+      { items:[] }) : { items:[] },
   ])
 
   const rawShipments = pageItems(shipmentPage)
-  const mappedCustomerShipments = rawShipments.map(mapCustomerShipment)
+  const mappedCustomerShipments = mapSnapshotRecords(
+    'Shipments', rawShipments, mapCustomerShipment, loadWarnings)
   const rawManifests = pageItems(manifestPage)
-  const manifests = rawManifests.map(mapManifest)
+  const manifests = mapSnapshotRecords(
+    'Manifests', rawManifests, mapManifest, loadWarnings)
   const customerShipments = mappedCustomerShipments.map((shipment) => {
     const linkedManifest = manifests.find((manifest) =>
       manifest.lineItems.some((line) =>
@@ -1316,8 +1653,9 @@ async function loadOperationsSnapshot(permissions: string[]): Promise<Operations
       departure:linkedManifest ? dateLabel(linkedManifest.manifestDate) : 'Awaiting manifest',
     }
   })
-  const invoices = pageItems(invoicePage).map(mapInvoice)
-  const customers = pageItems(clientPage).map((value) => {
+  const invoices = mapSnapshotRecords(
+    'Sales invoices', pageItems(invoicePage), mapInvoice, loadWarnings)
+  const customers = mapSnapshotRecords('Customers', pageItems(clientPage), (value) => {
     const relatedShipments = customerShipments.filter((item) => item.clientId === value.id)
     const relatedInvoices = invoices.filter((item) => item.customerId === value.id && item.invoiceType === 'Sales invoice')
     const branchApi = branchById.get(value.hubId)
@@ -1343,37 +1681,58 @@ async function loadOperationsSnapshot(permissions: string[]): Promise<Operations
       totalSpend:relatedInvoices.reduce((total, item) => total + item.amount, 0),
       referralCount:value.referralCount ?? 0,
       loyaltyPoints:value.loyaltyPoints ?? 0,
+      referredByCustomerId:value.referredByClientId ?? undefined,
+      referredByName:value.referredByName ?? undefined,
+      referredByClientNumber:value.referredByClientNumber ?? undefined,
     } satisfies Customer
-  })
-  const transactions = pageItems(transactionPage).map(mapTransaction)
-  const receipts = pageItems(receiptPage).filter((value) => value.type === 'Receipt')
-    .map((value) => mapReceipt(value, invoices, customerShipments, customers))
-  const cargoIssues = pageItems(issuePage).map((value) => mapIssue(value, customerShipments, manifests))
-  const serviceRoutes = pageItems(serviceRoutePage).map(mapServiceRoute)
+  }, loadWarnings)
+  const transactions = mapSnapshotRecords(
+    'Financial transactions', pageItems(transactionPage), mapTransaction, loadWarnings)
+  const receipts = mapSnapshotRecords(
+    'Sales receipts',
+    pageItems(receiptPage).filter((value) => value.type === 'Receipt'),
+    (value) => mapReceipt(value, invoices, customerShipments, customers, selectedBranch),
+    loadWarnings,
+  )
+  const cargoIssues = mapSnapshotRecords(
+    'Cargo issues', pageItems(issuePage),
+    (value) => mapIssue(value, customerShipments, manifests), loadWarnings)
+  const serviceRoutes = mapSnapshotRecords(
+    'Service routes', pageItems(serviceRoutePage), mapServiceRoute, loadWarnings)
   return {
     customerShipments,
     customers,
     manifests,
     invoices,
-    quotations:pageItems(quotationPage).map((value) =>
-      quotationFromApi(value, customers, serviceRoutes)),
+    quotations:mapSnapshotRecords(
+      'Sales quotations', pageItems(quotationPage),
+      (value) => quotationFromApi(value, customers, serviceRoutes), loadWarnings),
     transactions,
     receipts,
-    servicePriceItems:pageItems(pricePage).map(mapPrice),
+    servicePriceItems:mapSnapshotRecords(
+      'Shipping prices', pageItems(pricePage), mapPrice, loadWarnings),
     serviceRoutes,
-    pickupBookings:pageItems(pickupPage).map(mapPickup),
-    staffMembers:staffRows.map(mapStaff),
-    notifications:pageItems(notificationPage).map(mapNotification),
-    auditEvents:pageItems(auditPage).map(mapAudit),
+    pickupBookings:mapSnapshotRecords(
+      'Pickup bookings', pageItems(pickupPage), mapPickup, loadWarnings),
+    staffMembers:mapSnapshotRecords(
+      'Staff directory', staffRows, mapStaff, loadWarnings),
+    notifications:mapSnapshotRecords(
+      'Notifications', pageItems(notificationPage), mapNotification, loadWarnings),
+    auditEvents:mapSnapshotRecords(
+      'Activity log', pageItems(auditPage),
+      (value) => mapAudit(value, staffRows), loadWarnings),
     cargoIssues,
-    shipments:manifests.map(mapShipmentFromManifest),
-    legacyImportBatches:pageItems(legacyImportPage).map(mapLegacyImportBatch),
+    shipments:mapSnapshotRecords(
+      'Manifest tracking', manifests, mapShipmentFromManifest, loadWarnings),
+    legacyImportBatches:mapSnapshotRecords(
+      'Legacy imports', pageItems(legacyImportPage),
+      (value) => mapLegacyImportBatch(value, staffRows), loadWarnings),
+    loadWarnings:loadWarnings.sort((left, right) => left.source.localeCompare(right.source)),
   }
 }
 
 function apiErrorMessage(error: unknown) {
-  if (error instanceof ApiProblem) return error.problem.detail ?? error.problem.title
-  return error instanceof Error ? error.message : 'The server could not complete the request.'
+  return userFacingError(error)
 }
 
 function possibleExistingId(error: unknown) {
@@ -1426,26 +1785,146 @@ function duplicateReviewFromError(error: unknown): ClientDuplicateReview | undef
   }
 }
 
+export function operationReviewFromError(error: unknown): OperationDuplicateReview | undefined {
+  if (!(error instanceof ApiProblem)) return undefined
+  const supportedCodes = new Set([
+    'DUPLICATE_OPERATION_CONFIRMATION_REQUIRED',
+    'DUPLICATE_OPERATION_QUEUED',
+    'DUPLICATE_OPERATION_CONFIRMATION_INVALID',
+  ])
+  if (!error.problem.code || !supportedCodes.has(error.problem.code)) return undefined
+  const reviewId = error.problem.operationReviewId ?? error.problem.OperationReviewId
+  if (typeof reviewId !== 'string') return undefined
+  const stringValue = (camel: string, pascal: string) => {
+    const value = error.problem[camel] ?? error.problem[pascal]
+    return typeof value === 'string' ? value : undefined
+  }
+  const retryAfter = error.problem.retryAfterSeconds ?? error.problem.RetryAfterSeconds
+  return {
+    reviewId,
+    conflictingOperationId:stringValue('conflictingOperationId', 'ConflictingOperationId'),
+    conflictingReference:stringValue('conflictingReference', 'ConflictingReference'),
+    conflictingUserName:stringValue('conflictingUserName', 'ConflictingUserName'),
+    summary:stringValue('operationSummary', 'OperationSummary'),
+    queued:error.problem.code === 'DUPLICATE_OPERATION_QUEUED',
+    retryAfterSeconds:typeof retryAfter === 'number' ? retryAfter : undefined,
+  }
+}
+
+interface PendingOperationConfirmation {
+  id: string
+  review: OperationDuplicateReview
+}
+
+export async function retryQueuedOperation<T extends { operationReview?: OperationDuplicateReview }>(
+  initial: T,
+  retry: (reviewId: string) => Promise<T>,
+): Promise<T> {
+  let result = initial
+  for (let attempt = 0; attempt < 3 && result.operationReview?.queued; attempt += 1) {
+    const review = result.operationReview
+    const delayMs = Math.min(3_000, Math.max(500, (review.retryAfterSeconds ?? 1) * 1_000))
+    await new Promise((resolve) => globalThis.setTimeout(resolve, delayMs))
+    result = await retry(review.reviewId)
+  }
+  return result
+}
+
 export function LiveOperationsProvider({ children }: { children: ReactNode }) {
+  const queryClient = useQueryClient()
   const { user } = useAuth()
-  const { branch, notify } = useApp()
+  const { branch, period, notify } = useApp()
+  const confirmationResolvers = useRef(new Map<string, (confirmed: boolean) => void>())
+  const lastLoadWarningSignature = useRef('')
+  const [confirmationQueue, setConfirmationQueue] = useState<PendingOperationConfirmation[]>([])
+  const currentConfirmation = confirmationQueue[0]
+  const requestOperationConfirmation = useCallback((review: OperationDuplicateReview) =>
+    new Promise<boolean>((resolve) => {
+      const id = createUuid()
+      confirmationResolvers.current.set(id, resolve)
+      setConfirmationQueue((current) => [...current, { id, review }])
+    }), [])
+  const settleOperationConfirmation = useCallback((id: string, confirmed: boolean) => {
+    const resolve = confirmationResolvers.current.get(id)
+    confirmationResolvers.current.delete(id)
+    setConfirmationQueue((current) => current.filter((item) => item.id !== id))
+    resolve?.(confirmed)
+  }, [])
+  useEffect(() => () => {
+    confirmationResolvers.current.forEach((resolve) => resolve(false))
+    confirmationResolvers.current.clear()
+  }, [])
   const permissions = user?.apiPermissions ?? []
   const query = useQuery({
-    queryKey:['operations-snapshot', user?.id, branch],
+    queryKey:['operations-snapshot', user?.id, branch, period],
     queryFn:() => {
       apiClient.setActiveBranch(branch)
-      return loadOperationsSnapshot(permissions)
+      return loadOperationsSnapshot(
+        permissions,
+        period,
+        branchIdFromText(branch) ?? 'manchester',
+      )
     },
     enabled:Boolean(user),
     staleTime:30_000,
+    refetchInterval:30_000,
+    refetchIntervalInBackground:false,
+    refetchOnWindowFocus:true,
+    refetchOnReconnect:true,
+    retry:1,
   })
-  const data = query.data ?? emptySnapshot
+  const baseData = query.data ?? emptySnapshot
+  const activityLogQuery = useQuery({
+    queryKey:['activity-log', user?.id, branch, period],
+    queryFn:({ signal }) => {
+      apiClient.setActiveBranch(branch)
+      return loadActivityLog(period, baseData.staffMembers, signal)
+    },
+    enabled:Boolean(user && query.data && permissions.includes('audit:read')),
+    staleTime:15_000,
+    refetchInterval:ACTIVITY_LOG_REFRESH_INTERVAL_MS,
+    refetchIntervalInBackground:false,
+    refetchOnWindowFocus:true,
+    refetchOnReconnect:true,
+    retry:1,
+    structuralSharing:(previous, next) => preserveUnchangedActivityEvents(
+      previous as AuditEvent[] | undefined,
+      next as AuditEvent[],
+    ),
+  })
+  const activityLog = activityLogQuery.data &&
+    activityLogQuery.dataUpdatedAt >= query.dataUpdatedAt
+    ? activityLogQuery.data
+    : baseData.auditEvents
+  const data = useMemo<OperationsSnapshot>(() => ({
+    ...baseData,
+    auditEvents:activityLog,
+  }), [activityLog, baseData])
   const refresh = useCallback(async () => { await query.refetch() }, [query])
 
   useEffect(() => {
-    if (!query.error) return
+    if (!query.error || query.data) return
     notify({ title:'Live records could not be refreshed', detail:apiErrorMessage(query.error), tone:'danger' })
-  }, [notify, query.error])
+  }, [notify, query.data, query.error])
+
+  useEffect(() => {
+    const signature = baseData.loadWarnings
+      .map((warning) => `${warning.source}:${warning.message}`)
+      .join('|')
+    if (!signature) {
+      lastLoadWarningSignature.current = ''
+      return
+    }
+    if (signature === lastLoadWarningSignature.current) return
+    lastLoadWarningSignature.current = signature
+    const sources = baseData.loadWarnings.map((warning) => warning.source).join(', ')
+    notify({
+      title:'Some live records need attention',
+      detail:`Loaded the available records. Could not refresh: ${sources}.`,
+      tone:'warning',
+      presentation:'toast',
+    })
+  }, [baseData.loadWarnings, notify])
 
   const markRead = useCallback(async (id: string) => {
     await apiClient.request<void>(`/api/notifications/${id}/read`, { method:'POST', body:'{}' })
@@ -1461,7 +1940,13 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
     try {
       const value = await apiClient.request<ClientApi>('/api/clients', {
         method:'POST',
-        body:JSON.stringify({ name:input.name, phone:input.phone, email:input.email || null, duplicateReviewId:null }),
+        body:JSON.stringify({
+          name:input.name,
+          phone:input.phone,
+          email:input.email || null,
+          duplicateReviewId:null,
+          referredByClientId:input.referredByClientId || null,
+        }),
       })
       await refresh()
       const branchId = branchIdFromText(input.branch) ?? 'manchester'
@@ -1472,6 +1957,7 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
           phone:value.phone, branch:branchName(branchId), shipments:0, balance:0, currency:input.currency,
           manager:input.manager, joined:dateLabel(value.addedAt), lastPatronage:'No shipment yet',
           totalSpend:0, referralCount:0, loyaltyPoints:0,
+          referredByCustomerId:input.referredByClientId || undefined,
         },
       }
     } catch (error) {
@@ -1479,14 +1965,13 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
     }
   }, [refresh])
 
-  const createCustomerShipment = useCallback(async (
+  const createCustomerShipment = useCallback(async function submitCustomerShipment(
     shipment: CustomerShipment,
     invoice: Invoice,
     customerInput: ShipmentCustomerInput,
-  ): Promise<CustomerShipmentCreateResult> => {
-    if (!shipment.manifestId) {
-      return { ok:false, message:'Choose the dated country-route manifest before creating the shipment.' }
-    }
+    _actor?: string,
+    operationReviewId?: string,
+  ): Promise<CustomerShipmentCreateResult> {
     const requestBranch = branchIdFromText(customerInput.branch)
     if (!requestBranch) {
       return {
@@ -1498,6 +1983,7 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
       cataloguePriceId:item.cataloguePriceId,
       quantity:item.quantity,
       appliedUnitPrice:item.appliedUnitPrice ?? null,
+      discountAmount:item.discountAmount ?? 0,
     })) ?? []
     const payload = {
       client:{
@@ -1507,12 +1993,15 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
         email:customerInput.email || null,
         duplicateReviewId:customerInput.duplicateReviewId || null,
         possibleMatchOverrideReason:customerInput.duplicateReviewReason || null,
+        referredByClientId:customerInput.id ? null : customerInput.referredByClientId || null,
       },
       receiverName:shipment.receiver?.name || shipment.customer,
       method:shipment.service.startsWith('Air') ? 'Air' : 'Sea',
       destination:{
         countryCode:shipment.destinationCountry || shipment.city?.split(',').at(-1)?.trim() || 'NG',
         cityOrState:shipment.city?.split(',')[0]?.trim() || 'Destination',
+        city:shipment.handoverMethod === 'Delivery'
+          ? shipment.deliveryCity?.trim() || null : null,
         address:shipment.handoverMethod === 'Delivery'
           ? shipment.deliveryAddress || null : null,
       },
@@ -1537,6 +2026,7 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
           lengthCm:item.lengthCm,
           widthCm:item.widthCm,
           heightCm:item.heightCm,
+          discountAmount:item.discountAmount ?? 0,
         })),
         appliedBasePrice:shipment.appliedBasePrice ?? null,
         appliedPriceReason:shipment.appliedPriceReason || null,
@@ -1546,11 +2036,13 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
           amount:item.amount,
           description:item.description || null,
           cataloguePriceId:item.cataloguePriceId || null,
+          discountAmount:item.discountAmount ?? 0,
         })),
         extraCharges:(shipment.extraCharges ?? []).map((item) => ({
           description:item.description,
           quantity:item.quantity,
           unitPrice:item.unitPrice,
+          discountAmount:item.discountAmount ?? 0,
         })),
       },
       invoiceLines:(invoice.lineItems ?? []).map((line) => ({
@@ -1559,6 +2051,7 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
         unit:line.unit,
         unitPrice:line.unitPrice,
         taxRate:line.vatRate,
+        discountAmount:line.discountAmount ?? 0,
       })),
       payment:{
         state:shipment.paymentStatus,
@@ -1567,19 +2060,20 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
         reference:invoice.paymentReference?.trim() || null,
       },
       creditApplications:[],
-      referredByClientId:invoice.referredByCustomerId || null,
-      manifestId:shipment.manifestId,
+      referredByClientId:null,
+      manifestId:shipment.manifestId || null,
       serviceRouteId:shipment.serviceRouteId || null,
       sourceQuotationId:shipment.sourceQuotationApiId || null,
       onwardCarrierName:shipment.onwardCarrierName || null,
       onwardTrackingReference:shipment.onwardTrackingReference || null,
       invoiceDueDate:shipment.invoiceDueDate || null,
+      operationReviewId:operationReviewId || null,
     }
     try {
       const created = await apiClient.request<CustomerShipmentApi>('/api/customer-shipments', {
         method:'POST',
         headers:{
-          'Idempotency-Key':crypto.randomUUID(),
+          'Idempotency-Key':createUuid(),
           'X-Active-Branch':requestBranch,
         },
         body:JSON.stringify(payload),
@@ -1587,19 +2081,38 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
       await refresh()
       return {
         ok:true,
-        message:`${created.invoiceNumber ?? created.shipmentNumber} was created as the invoice and shipment identifier and added to the selected manifest.`,
+        message:shipment.manifestId
+          ? `${created.invoiceNumber ?? created.shipmentNumber} was created as the invoice and shipment identifier and added to the selected manifest.`
+          : `${created.invoiceNumber ?? created.shipmentNumber} was created with its invoice and is awaiting manifest assignment.`,
         customer:data.customers.find((item) => item.id === created.clientId),
         resourceId:created.invoiceNumber ?? created.shipmentNumber,
       }
     } catch (error) {
-      return {
+      if (import.meta.env.DEV && error instanceof ApiProblem) {
+        console.warn('Customer shipment request was rejected.', JSON.stringify({
+          code:error.problem.code,
+          detail:error.problem.detail,
+          errors:error.problem.errors,
+          correlationId:error.problem.correlationId,
+        }))
+      }
+      const rejected: CustomerShipmentCreateResult = {
         ok:false,
         message:apiErrorMessage(error),
         existingId:possibleExistingId(error),
         duplicateReview:duplicateReviewFromError(error),
+        operationReview:operationReviewFromError(error),
       }
+      if (!operationReviewId && rejected.operationReview &&
+          await requestOperationConfirmation(rejected.operationReview)) {
+        const retried = await submitCustomerShipment(
+          shipment, invoice, customerInput, _actor, rejected.operationReview.reviewId)
+        return retryQueuedOperation(retried, (reviewId) => submitCustomerShipment(
+          shipment, invoice, customerInput, _actor, reviewId))
+      }
+      return rejected
     }
-  }, [data.customers, data.servicePriceItems, refresh])
+  }, [data.customers, data.servicePriceItems, refresh, requestOperationConfirmation])
 
   const updateCustomerShipment = useCallback(async (
     id: string,
@@ -1607,6 +2120,14 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
   ): Promise<MoneyRecordResult> => {
     const current = data.customerShipments.find((item) => item.id === id)
     if (!current) return { ok:false, message:'This shipment is no longer available. Reload the page and try again.' }
+    const mutationBranch = branchIdFromText(current.branch)
+    if (!mutationBranch) {
+      return {
+        ok:false,
+        message:'The shipment origin hub could not be confirmed. Reload the record before editing it.',
+      }
+    }
+    const branchHeader = { 'X-Active-Branch':mutationBranch }
     const currentManifest = data.manifests.find((manifest) =>
       manifest.lineItems.some((line) => line.shipmentNumber === id ||
         line.trackingNumber === current.id))
@@ -1616,12 +2137,14 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
     try {
       await apiClient.request<CustomerShipmentApi>(`/api/customer-shipments/${encodeURIComponent(id)}`, {
         method:'PATCH',
-        headers:{ 'If-Match':`"${current.rowVersion ?? 1}"` },
+        headers:{ ...branchHeader, 'If-Match':`"${current.rowVersion ?? 1}"` },
         body:JSON.stringify({
           receiverName:input.receiverName,
           destination:{
             countryCode:input.destinationCountry.trim().toUpperCase(),
             cityOrState:input.destinationCity.trim(),
+            city:input.handoverMethod === 'Delivery'
+              ? input.deliveryCity?.trim() || null : null,
             address:input.handoverMethod === 'Delivery' ? input.deliveryAddress?.trim() || null : null,
           },
           handoverMethod:input.handoverMethod,
@@ -1634,6 +2157,11 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
           contents:input.contents?.trim() || null,
           pieceCount:input.pieces,
           reason:input.reason,
+          confirmation:input.confirmation ?? null,
+          invoiceDueDate:input.invoiceDueDate || null,
+          preferredPaymentMethod:input.paymentMethod
+            ? apiPaymentMethod(input.paymentMethod)
+            : null,
           pricing:input.pricing ? {
             method:input.pricing.method === 'Weight' ? 'Weight' : 'BoxSizesAndItems',
             actualWeightKg:input.pricing.actualWeightKg ?? null,
@@ -1648,6 +2176,7 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
               lengthCm:item.lengthCm,
               widthCm:item.widthCm,
               heightCm:item.heightCm,
+              discountAmount:item.discountAmount ?? 0,
             })),
             appliedBasePrice:input.pricing.appliedBasePrice ?? null,
             appliedPriceReason:input.pricing.appliedPriceReason?.trim() || null,
@@ -1657,11 +2186,13 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
               amount:item.amount,
               description:item.description?.trim() || null,
               cataloguePriceId:item.cataloguePriceId || null,
+              discountAmount:item.discountAmount ?? 0,
             })),
             extraCharges:(input.pricing.extraCharges ?? []).map((item) => ({
               description:item.description,
               quantity:item.quantity,
               unitPrice:item.unitPrice,
+              discountAmount:item.discountAmount ?? 0,
             })),
           } : null,
         }),
@@ -1672,7 +2203,7 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
           `/api/operations/manifests/${currentManifest.id}/lines/${currentLine.id}?reason=${encodeURIComponent(input.reason)}`,
           {
             method:'DELETE',
-            headers:{ 'If-Match':`"${currentLine.rowVersion ?? 1}"` },
+            headers:{ ...branchHeader, 'If-Match':`"${currentLine.rowVersion ?? 1}"` },
           },
         )
       } else if (currentManifest && currentLine && input.manifestId && currentManifest.id !== input.manifestId) {
@@ -1680,7 +2211,7 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
           `/api/operations/manifests/${input.manifestId}/reassign-line`,
           {
             method:'POST',
-            headers:{ 'If-Match':`"${currentLine.rowVersion ?? 1}"` },
+            headers:{ ...branchHeader, 'If-Match':`"${currentLine.rowVersion ?? 1}"` },
             body:JSON.stringify({
               invoiceNumber:current.invoiceNumber ?? current.id,
               confirm:true,
@@ -1691,7 +2222,7 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
       } else if (!currentLine && input.manifestId) {
         await apiClient.request<ManifestLineApi>(`/api/operations/manifests/${input.manifestId}/lines`, {
           method:'POST',
-          headers:{ 'Idempotency-Key':crypto.randomUUID() },
+          headers:{ ...branchHeader, 'Idempotency-Key':createUuid() },
           body:JSON.stringify({
             invoiceNumber:current.invoiceNumber ?? current.id,
             senderName:current.customer,
@@ -1723,7 +2254,7 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
       const destinationParts = manifest.portOfDischarge.split(',').map((value) => value.trim())
       const created = await apiClient.request<ManifestApi>('/api/operations/manifests', {
         method:'POST',
-        headers:{ ...branchHeader, 'Idempotency-Key':crypto.randomUUID() },
+        headers:{ ...branchHeader, 'Idempotency-Key':createUuid() },
         body:JSON.stringify({
           serviceRouteId:manifest.serviceRouteId || null,
           manifestDate:manifest.manifestDate,
@@ -1757,7 +2288,7 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
       for (const line of manifest.lineItems) {
         await apiClient.request<ManifestLineApi>(`/api/operations/manifests/${created.id}/lines`, {
           method:'POST',
-          headers:{ ...branchHeader, 'Idempotency-Key':crypto.randomUUID() },
+        headers:{ ...branchHeader, 'Idempotency-Key':createUuid() },
           body:JSON.stringify({
             invoiceNumber:line.invoiceNumber || line.shipmentNumber || line.trackingNumber,
             senderName:line.senderName,
@@ -1814,7 +2345,7 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
         if (!original) {
           await apiClient.request<ManifestLineApi>(`/api/operations/manifests/${existing.id}/lines`, {
             method:'POST',
-            headers:{ ...branchHeader, 'Idempotency-Key':crypto.randomUUID() },
+            headers:{ ...branchHeader, 'Idempotency-Key':createUuid() },
             body:JSON.stringify({
               invoiceNumber:line.invoiceNumber || line.shipmentNumber || line.trackingNumber,
               senderName:line.senderName,
@@ -1849,6 +2380,20 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
     await refresh()
   }, [data.manifests, refresh])
 
+  const updateManifestExpectedArrival = useCallback(async (
+    manifestId: string,
+    rowVersion: number,
+    expectedArrivalDate: string,
+    reason: string,
+  ) => {
+    await apiClient.request<ManifestApi>(`/api/operations/manifests/${manifestId}/expected-arrival`, {
+      method:'PATCH',
+      headers:{ 'If-Match':`"${rowVersion}"` },
+      body:JSON.stringify({ expectedArrivalDate, reason }),
+    })
+    await refresh()
+  }, [refresh])
+
   const removeManifestLine = useCallback(async (manifestId: string, lineId: string, actor: string) => {
     const line = data.manifests.find((item) => item.id === manifestId)?.lineItems.find((item) => item.id === lineId)
     if (!line) return false
@@ -1864,8 +2409,17 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
     }
   }, [data.manifests, refresh])
 
-  const savePickupBooking = useCallback(async (pickup: PickupBooking) => {
+  const savePickupBooking = useCallback(async (pickup: PickupBooking, options?: { allowPotentialDuplicate?: boolean }) => {
     const existing = data.pickupBookings.find((item) => item.id === pickup.id)
+    const mutationBranch = branchIdFromText(pickup.branch)
+    if (!mutationBranch) {
+      return {
+        ok:false,
+        code:'BRANCH_REQUIRED',
+        message:'Choose Manchester, Lagos or Guangzhou as the managing hub before saving this pickup.',
+      }
+    }
+    const branchHeader = { 'X-Active-Branch':mutationBranch }
     const scheduledAt = new Date(`${pickup.pickupDate}T${pickup.pickupTime}:00`).toISOString()
     const base = {
       name:pickup.clientName,
@@ -1874,19 +2428,19 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
       address:pickup.pickupAddress,
       city:pickup.city,
       scheduledAt,
-      goodsType:pickup.itemType === 'Fragile' ? 'Fragile' : 'NonFragile',
+      goodsType:pickup.itemType === 'Fragile' ? 'Fragile' : pickup.itemType === 'Mixed' ? 'Mixed' : 'NonFragile',
       contents:pickup.contents,
       handlingNote:pickup.itemNotes || null,
-      expectedPieceCount:1,
-      actualWeightKg:1,
-      chargeableWeightKg:1,
+      expectedPieceCount:null,
+      actualWeightKg:null,
+      chargeableWeightKg:null,
       boxSizes:[],
     }
     try {
       if (existing) {
-        await apiClient.request<PickupApi>(`/api/schedule/pickups/${pickup.id}`, {
+        await apiClient.request<PickupApi>(`/api/schedule/pickups/${existing.apiId ?? pickup.id}`, {
           method:'PATCH',
-          headers:{ 'If-Match':`"${existing.rowVersion ?? 1}"` },
+          headers:{ ...branchHeader, 'If-Match':`"${existing.rowVersion ?? 1}"` },
           body:JSON.stringify({ ...base, reason:'Updated from the pickup schedule.' }),
         })
       } else {
@@ -1894,7 +2448,7 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
           ? Math.max(0.01, pickup.amount / 2) : 0
         await apiClient.request<PickupApi>('/api/schedule/pickups', {
           method:'POST',
-          headers:{ 'Idempotency-Key':crypto.randomUUID() },
+          headers:{ ...branchHeader, 'Idempotency-Key':createUuid() },
           body:JSON.stringify({
             clientId:pickup.customerId || null,
             ...base,
@@ -1903,39 +2457,45 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
               state:pickup.paymentStatus === 'Part paid' ? 'PartPaid' : pickup.paymentStatus,
               amountPaid:paid,
               method:paid > 0 ? apiPaymentMethod(pickup.paymentMethod) : null,
-              reference:paid > 0 && pickup.paymentMethod !== 'Cash' ? `PICKUP-${crypto.randomUUID()}` : null,
+              reference:paid > 0 && pickup.paymentMethod !== 'Cash' ? `PICKUP-${createUuid()}` : null,
             },
+            allowPotentialDuplicate:Boolean(options?.allowPotentialDuplicate),
+            duplicateReason:options?.allowPotentialDuplicate
+              ? 'Confirmed as a separate pickup by schedule staff.'
+              : null,
           }),
         })
       }
       await refresh()
-      return true
-    } catch {
-      return false
+      return { ok:true, message:existing ? 'Pickup updated.' : 'Pickup booked.' }
+    } catch (error) {
+      return {
+        ok:false,
+        code:error instanceof ApiProblem && typeof error.problem.code === 'string'
+          ? error.problem.code : undefined,
+        message:apiErrorMessage(error),
+      }
     }
   }, [data.pickupBookings, refresh])
 
-  const setPickupBookingStatus = useCallback(async (id: string, status: PickupBooking['status'], actor: string) => {
+  const setPickupBookingStatus = useCallback(async (id: string, status: PickupBooking['status'], actor: string, reason?: string) => {
     const pickup = data.pickupBookings.find((item) => item.id === id)
     if (!pickup) return false
+    const mutationBranch = branchIdFromText(pickup.branch)
+    if (!mutationBranch) return false
+    const apiId = pickup.apiId ?? id
     try {
       if (status === 'Cancelled') {
-        await apiClient.request<PickupApi>(`/api/schedule/pickups/${id}/cancel`, {
+        await apiClient.request<PickupApi>(`/api/schedule/pickups/${apiId}/cancel`, {
           method:'POST',
-          headers:{ 'If-Match':`"${pickup.rowVersion ?? 1}"` },
-          body:JSON.stringify({ reason:`Cancelled by ${actor}.` }),
+          headers:{ 'X-Active-Branch':mutationBranch, 'If-Match':`"${pickup.rowVersion ?? 1}"` },
+          body:JSON.stringify({ reason:reason?.trim() || `Cancelled by ${actor}.` }),
         })
       } else if (status === 'Collected') {
-        await apiClient.request<PickupApi>(`/api/schedule/pickups/${id}/mark-collected`, {
+        await apiClient.request<PickupApi>(`/api/schedule/pickups/${apiId}/mark-collected`, {
           method:'POST',
-          headers:{ 'If-Match':`"${pickup.rowVersion ?? 1}"` },
-          body:JSON.stringify({ reason:`Collection confirmed by ${actor}.` }),
-        })
-      } else if (status === 'Driver assigned') {
-        await apiClient.request<PickupApi>(`/api/schedule/pickups/${id}/assign-driver`, {
-          method:'POST',
-          headers:{ 'If-Match':`"${pickup.rowVersion ?? 1}"` },
-          body:JSON.stringify({ driverUserId:null, team:pickup.assignedDriver || 'BiGSAM collection team', reason:`Assigned by ${actor}.` }),
+          headers:{ 'X-Active-Branch':mutationBranch, 'If-Match':`"${pickup.rowVersion ?? 1}"` },
+          body:JSON.stringify({ reason:reason?.trim() || null }),
         })
       }
       await refresh()
@@ -1945,13 +2505,15 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
     }
   }, [data.pickupBookings, refresh])
 
-  const removePickupBooking = useCallback(async (id: string, actor: string) => {
+  const removePickupBooking = useCallback(async (id: string, actor: string, reason?: string) => {
     const pickup = data.pickupBookings.find((item) => item.id === id)
     if (!pickup) return false
+    const mutationBranch = branchIdFromText(pickup.branch)
+    if (!mutationBranch) return false
     try {
-      await apiClient.request<void>(`/api/schedule/pickups/${id}?reason=${encodeURIComponent(`Removed by ${actor}.`)}`, {
+      await apiClient.request<void>(`/api/schedule/pickups/${pickup.apiId ?? id}?reason=${encodeURIComponent(reason?.trim() || `Removed by ${actor}.`)}`, {
         method:'DELETE',
-        headers:{ 'If-Match':`"${pickup.rowVersion ?? 1}"` },
+        headers:{ 'X-Active-Branch':mutationBranch, 'If-Match':`"${pickup.rowVersion ?? 1}"` },
       })
       await refresh()
       return true
@@ -1965,7 +2527,7 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
     try {
       await apiClient.request('/api/finance/credit-notes', {
         method:'POST',
-        headers:{ 'Idempotency-Key':crypto.randomUUID() },
+        headers:{ 'Idempotency-Key':createUuid() },
         body:JSON.stringify({
           clientId:invoice.customerId,
           originalInvoiceNumber:null,
@@ -1995,6 +2557,7 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
             unit:line.unit,
             unitPrice:line.unitPrice,
             taxRate:line.vatRate,
+            discountAmount:line.discountAmount ?? 0,
           })) ?? null,
         }),
       })
@@ -2009,12 +2572,14 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
     try {
       await apiClient.request('/api/sales/quotations', {
         method:'POST',
-        headers:{ 'Idempotency-Key':crypto.randomUUID() },
+        headers:{ 'Idempotency-Key':createUuid() },
         body:JSON.stringify({
           customerId:quotation.customerId,
           route:quotation.route,
           validUntil:new Date(`${quotation.validUntil}T23:59:59`).toISOString(),
           note:quotation.note || null,
+          goodsType:quotation.goodsType || null,
+          contents:quotation.contents || null,
           initialStatus:quotation.status,
           serviceRouteId:quotation.serviceRouteId || null,
           destinationCountryCode:quotation.destinationCountry || null,
@@ -2023,6 +2588,16 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
             description:line.description,
             quantity:line.quantity,
             unitPrice:line.unitPrice,
+            discountAmount:line.discountAmount ?? 0,
+            entryKind:line.entryKind || null,
+            seaSize:line.seaSize || null,
+            actualWeightKg:line.actualWeightKg ?? null,
+            lengthCm:line.lengthCm ?? null,
+            widthCm:line.widthCm ?? null,
+            heightCm:line.heightCm ?? null,
+            volumetricWeightKg:line.volumetricWeightKg ?? null,
+            chargeableWeightKg:line.chargeableWeightKg ?? null,
+            chargeableQuantity:line.chargeableQuantity ?? null,
           })),
         }),
       })
@@ -2046,12 +2621,24 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
           destinationCountryCode:quotation.destinationCountry || null,
           validUntil:new Date(`${quotation.validUntil}T23:59:59`).toISOString(),
           note:quotation.note || null,
+          goodsType:quotation.goodsType || null,
+          contents:quotation.contents || null,
           discountAmount:quotation.discountAmount ?? 0,
           reason,
           lines:quotation.lines.map((line) => ({
             description:line.description,
             quantity:line.quantity,
             unitPrice:line.unitPrice,
+            discountAmount:line.discountAmount ?? 0,
+            entryKind:line.entryKind || null,
+            seaSize:line.seaSize || null,
+            actualWeightKg:line.actualWeightKg ?? null,
+            lengthCm:line.lengthCm ?? null,
+            widthCm:line.widthCm ?? null,
+            heightCm:line.heightCm ?? null,
+            volumetricWeightKg:line.volumetricWeightKg ?? null,
+            chargeableWeightKg:line.chargeableWeightKg ?? null,
+            chargeableQuantity:line.chargeableQuantity ?? null,
           })),
         }),
       })
@@ -2084,7 +2671,7 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
   const convertQuotation = useCallback(async (
     id: string,
     _actor: string,
-    manifestId: string,
+    manifestId?: string,
     destinationCity?: string,
     deliveryAddress?: string,
     onwardCarrierName?: string,
@@ -2093,8 +2680,6 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
     const quotation = data.quotations.find((item) => item.id === id)
     if (!quotation?.apiId)
       return { ok:false, message:'Quotation not found.' }
-    if (!manifestId)
-      return { ok:false, message:'Choose the dated country-route manifest before converting this quotation.' }
     const mutationBranch = data.serviceRoutes.find((item) =>
       item.id === quotation.serviceRouteId)?.origin ??
       branchIdFromText(quotation.branch) ?? branch
@@ -2107,10 +2692,10 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
         method:'POST',
         headers:{
           'If-Match':`"${quotation.rowVersion ?? 1}"`,
-          'Idempotency-Key':crypto.randomUUID(),
+          'Idempotency-Key':createUuid(),
         },
         body:JSON.stringify({
-          manifestId,
+          manifestId:manifestId || null,
           preferredPaymentMethod:'BankTransfer',
           destinationCityOrState:destinationCity?.trim() || null,
           deliveryAddress:deliveryAddress?.trim() || null,
@@ -2121,7 +2706,7 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
       await refresh()
       return {
         ok:true,
-        message:`${quotation.id} became ${converted.invoiceNumber}; that number now identifies both the invoice and shipment.`,
+        message:`${quotation.id} became ${converted.invoiceNumber}; that number now identifies both the invoice and shipment${manifestId ? ' and it was added to the selected manifest.' : '. A compatible manifest can be assigned later.'}`,
         resourceId:converted.invoiceNumber,
       }
     } catch (error) {
@@ -2131,13 +2716,13 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
     }
   }, [branch, data.quotations, refresh])
 
-  const recordPayment = useCallback(async (input: RecordPaymentInput): Promise<MoneyRecordResult> => {
+  const recordPayment = useCallback(async function submitPayment(input: RecordPaymentInput): Promise<MoneyRecordResult> {
     const invoice = data.invoices.find((item) => item.id === input.invoiceId)
     if (!invoice) return { ok:false, message:'Invoice not found.' }
     try {
       await apiClient.request(`/api/finance/invoices/${invoice.id}/payments`, {
         method:'POST',
-        headers:{ 'Idempotency-Key':crypto.randomUUID() },
+        headers:{ 'Idempotency-Key':createUuid() },
         body:JSON.stringify({
           reference:input.reference,
           amount:input.amount,
@@ -2146,31 +2731,61 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
           notes:invoice.lineItems?.map((line) => line.description).filter(Boolean).join('; ') ||
             `Payment for ${invoice.id}`,
           bankAccountId:null,
+          operationReviewId:input.operationReviewId || null,
         }),
       })
       await refresh()
       return { ok:true, message:`Payment and receipt were recorded for ${invoice.id}.` }
     } catch (error) {
-      return { ok:false, message:apiErrorMessage(error) }
+      const rejected: MoneyRecordResult = {
+        ok:false,
+        code:error instanceof ApiProblem ? error.problem.code : undefined,
+        operationReview:operationReviewFromError(error),
+        message:apiErrorMessage(error),
+      }
+      if (!input.operationReviewId && rejected.operationReview &&
+          await requestOperationConfirmation(rejected.operationReview)) {
+        const retried = await submitPayment({
+          ...input, operationReviewId:rejected.operationReview.reviewId,
+        })
+        return retryQueuedOperation(retried, (reviewId) => submitPayment({
+          ...input, operationReviewId:reviewId,
+        }))
+      }
+      return rejected
     }
-  }, [data.invoices, refresh])
+  }, [data.invoices, refresh, requestOperationConfirmation])
 
-  const recordPurchase = useCallback(async (input: RecordPurchaseInput): Promise<MoneyRecordResult> => {
+  const recordPurchase = useCallback(async function submitPurchase(input: RecordPurchaseInput): Promise<MoneyRecordResult> {
     try {
+      const vatRate = Math.min(100, Math.max(0, input.vatRate ?? 0))
+      const { grossAmount, apiGrossUnitPrice } = calculatePurchaseSubmissionAmounts(input.amount, vatRate)
+      const purchaseDate = new Date(input.purchaseDate).toISOString()
       const purchase = await apiClient.request<{ id:string; purchaseNumber:string }>('/api/purchasing/purchases', {
         method:'POST',
+        headers:{ 'Idempotency-Key':createUuid() },
         body:JSON.stringify({
           supplierId:null,
           vendorName:input.counterparty,
-          type:input.category === 'Purchase' ? 'GoodsInput' : 'Service',
-          category:input.category === 'Purchase' ? 'Supplies' : 'Other',
+          vendorPhone:input.vendorPhone?.trim() || null,
+          type:input.purchaseKind === 'Goods' ? 'GoodsInput' : 'Service',
+          category:input.purchaseKind === 'Goods' ? 'Supplies' : input.purchaseKind === 'Running cost' ? 'Maintenance' : 'Other',
           branchCode:branchCode(input.branch),
-          purchaseDate:new Date().toISOString(),
+          purchaseDate,
           dueDate:null,
           currency:input.currency,
           description:input.description,
           supplierReference:input.reference,
-          lines:[{ description:input.description, quantity:1, unitPrice:input.amount, taxRate:0, inventoryItemId:null }],
+          allowPotentialDuplicate:input.allowPotentialDuplicate ?? false,
+          duplicateReason:input.duplicateReason?.trim() || null,
+          operationReviewId:input.operationReviewId || null,
+          lines:[{
+            description:input.description,
+            quantity:1,
+            unitPrice:apiGrossUnitPrice,
+            taxRate:vatRate,
+            vatTreatment:input.vatTreatment ?? 'NoVat',
+          }],
         }),
       })
       await apiClient.request(`/api/purchasing/purchases/${purchase.id}/submit`, { method:'POST', body:'{}' })
@@ -2181,31 +2796,76 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
           reason:`Approved for immediate payment by ${input.actor}.`,
         }),
       })
-      await apiClient.request(`/api/purchasing/purchases/${purchase.id}/payouts`, {
+      const payoutResult = await apiClient.request<{ payout?: { id?: string } }>(`/api/purchasing/purchases/${purchase.id}/payouts`, {
         method:'POST',
-        headers:{ 'Idempotency-Key':crypto.randomUUID() },
+        headers:{ 'Idempotency-Key':createUuid() },
         body:JSON.stringify({
           reference:input.reference || purchase.purchaseNumber,
-          amount:input.amount,
+          amount:grossAmount,
           currency:input.currency,
           method:apiPaymentMethod(input.paymentMethod),
           bankAccountId:null,
-          paidAt:new Date().toISOString(),
+          paidAt:purchaseDate,
           notes:`${input.description} · recorded by ${input.actor}.`,
         }),
       })
+      let receiptWarning = ''
+      if (input.receiptFile) {
+        try {
+          const formData = new FormData()
+          formData.append('file', input.receiptFile)
+          if (payoutResult.payout?.id) formData.append('payoutId', payoutResult.payout.id)
+          await apiClient.request(`/api/purchasing/purchases/${purchase.id}/receipts`, {
+            method:'POST',
+            body:formData,
+          })
+        } catch (uploadError) {
+          receiptWarning = ` The purchase and payment were saved, but the receipt upload failed: ${apiErrorMessage(uploadError)}`
+        }
+      }
       await refresh()
-      return { ok:true, message:`${purchase.purchaseNumber} was approved, paid and posted to the company accounts.` }
+      await queryClient.invalidateQueries({ queryKey:['business-snapshot'] })
+      return {
+        ok:true,
+        resourceId:purchase.purchaseNumber,
+        message:`${purchase.purchaseNumber} was approved, paid and posted to the company accounts.${receiptWarning}`,
+      }
     } catch (error) {
-      return { ok:false, message:apiErrorMessage(error) }
+      if (error instanceof ApiProblem && error.problem.code === 'POSSIBLE_DUPLICATE_PURCHASE') {
+        const duplicateReference = typeof error.problem.purchaseNumber === 'string'
+          ? error.problem.purchaseNumber
+          : undefined
+        return {
+          ok:false,
+          code:error.problem.code,
+          duplicateReference,
+          message:userFacingError(error),
+        }
+      }
+      const rejected: MoneyRecordResult = {
+        ok:false,
+        code:error instanceof ApiProblem ? error.problem.code : undefined,
+        operationReview:operationReviewFromError(error),
+        message:apiErrorMessage(error),
+      }
+      if (!input.operationReviewId && rejected.operationReview &&
+          await requestOperationConfirmation(rejected.operationReview)) {
+        const retried = await submitPurchase({
+          ...input, operationReviewId:rejected.operationReview.reviewId,
+        })
+        return retryQueuedOperation(retried, (reviewId) => submitPurchase({
+          ...input, operationReviewId:reviewId,
+        }))
+      }
+      return rejected
     }
-  }, [refresh])
+  }, [queryClient, refresh, requestOperationConfirmation])
 
-  const recordInflow = useCallback(async (input: RecordInflowInput): Promise<MoneyRecordResult> => {
+  const recordInflow = useCallback(async function submitInflow(input: RecordInflowInput): Promise<MoneyRecordResult> {
     try {
       await apiClient.request('/api/finance/inflows', {
         method:'POST',
-        headers:{ 'Idempotency-Key':crypto.randomUUID() },
+        headers:{ 'Idempotency-Key':createUuid() },
         body:JSON.stringify({
           counterparty:input.counterparty,
           amount:input.amount,
@@ -2218,20 +2878,36 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
               : input.category === 'Loan received' ? 'LoanReceived' : 'Adjustment',
           occurredAt:new Date().toISOString(),
           freightClassification:input.freightMode,
+          operationReviewId:input.operationReviewId || null,
         }),
       })
       await refresh()
       return { ok:true, message:'The incoming transaction and accounting entry were posted.' }
     } catch (error) {
-      return { ok:false, message:apiErrorMessage(error) }
+      const rejected: MoneyRecordResult = {
+        ok:false,
+        code:error instanceof ApiProblem ? error.problem.code : undefined,
+        operationReview:operationReviewFromError(error),
+        message:apiErrorMessage(error),
+      }
+      if (!input.operationReviewId && rejected.operationReview &&
+          await requestOperationConfirmation(rejected.operationReview)) {
+        const retried = await submitInflow({
+          ...input, operationReviewId:rejected.operationReview.reviewId,
+        })
+        return retryQueuedOperation(retried, (reviewId) => submitInflow({
+          ...input, operationReviewId:reviewId,
+        }))
+      }
+      return rejected
     }
-  }, [refresh])
+  }, [refresh, requestOperationConfirmation])
 
   const voidReceipt = useCallback(async (receiptNumber: string, reason: string): Promise<MoneyRecordResult> => {
     try {
       await apiClient.request(`/api/finance/receipts/${receiptNumber}/void`, {
         method:'POST',
-        headers:{ 'Idempotency-Key':crypto.randomUUID() },
+        headers:{ 'Idempotency-Key':createUuid() },
         body:JSON.stringify({ reason }),
       })
       await refresh()
@@ -2302,7 +2978,7 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
     } else {
       await apiClient.request('/api/sales/shipping-prices', {
         method:'POST',
-        headers:{ 'Idempotency-Key':crypto.randomUUID() },
+        headers:{ 'Idempotency-Key':createUuid() },
         body,
       })
     }
@@ -2331,9 +3007,6 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
           email:input.email,
           temporaryPassword:input.temporaryPassword,
           role,
-          employeeNumber:input.employeeNumber,
-          jobTitle:input.jobTitle || input.role,
-          department:input.department,
           branchCode:branchValue,
           hireDate:new Date().toISOString(),
         }),
@@ -2367,17 +3040,15 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
   }, [data.staffMembers, refresh])
 
   const reportCargoIssue = useCallback(async (issue: CargoIssue) => {
-    const shipment = data.customerShipments.find((item) => item.id === issue.trackingNumber)
-      ?? data.customerShipments.find((item) => item.id === issue.shipmentId)
-    const manifest = data.manifests.find((item) => item.id === issue.shipmentId)
     await apiClient.request('/api/operations/item-issues', {
       method:'POST',
-      headers:{ 'Idempotency-Key':crypto.randomUUID() },
+      headers:{ 'Idempotency-Key':createUuid() },
       body:JSON.stringify({
-        type:issue.type.replace(/\s+/g, ''),
+        type:cargoIssueTypeForApi(issue.type, issue.expectedPieces, issue.foundPieces),
         severity:issue.severity === 'Urgent' ? 'Critical' : issue.severity,
-        invoiceNumber:shipment?.id || null,
-        manifestId:manifest?.id || null,
+        customerShipmentId:issue.shipmentId,
+        invoiceNumber:issue.invoiceNumber ?? null,
+        manifestId:null,
         manifestLineId:null,
         expectedDetails:`Expected ${issue.expectedPieces} pieces at ${issue.expectedLocation}.`,
         foundDetails:`Found ${issue.foundPieces} pieces at ${issue.currentLocation}.`,
@@ -2388,17 +3059,17 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
       }),
     })
     await refresh()
-  }, [data.customerShipments, data.manifests, refresh])
+  }, [refresh])
 
   const updateCargoIssue = useCallback(async (id: string, input: CargoIssueUpdateInput) => {
     const issue = data.cargoIssues.find((value) => value.id === id)
     if (!issue) return
-    const state = input.status === 'Searching' ? 'Investigating' : input.status === 'Found · checking' ? 'OnHold' : 'Open'
-    await apiClient.request(`/api/operations/item-issues/${id}`, {
+    const state = cargoIssueStateForApi(input.status)
+    await apiClient.request(`/api/operations/item-issues/${issue.apiId ?? id}`, {
       method:'PATCH',
       headers:{ 'If-Match':`"${issue.rowVersion ?? 1}"` },
       body:JSON.stringify({
-        type:issue.type.replace(/\s+/g, ''),
+        type:cargoIssueTypeForApi(issue.type, issue.expectedPieces, issue.foundPieces),
         severity:issue.severity === 'Urgent' ? 'Critical' : issue.severity,
         state,
         expectedDetails:`Expected ${issue.expectedPieces} pieces at ${issue.expectedLocation}.`,
@@ -2416,7 +3087,7 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
   const resolveCargoIssue = useCallback(async (id: string, resolution: string) => {
     const issue = data.cargoIssues.find((value) => value.id === id)
     if (!issue) return
-    await apiClient.request(`/api/operations/item-issues/${id}/resolve`, {
+    await apiClient.request(`/api/operations/item-issues/${issue.apiId ?? id}/resolve`, {
       method:'POST',
       headers:{ 'If-Match':`"${issue.rowVersion ?? 1}"` },
       body:JSON.stringify({ confirmation:'RESOLVE', resolution }),
@@ -2435,10 +3106,12 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
     legacyImportBatches:data.legacyImportBatches,
     nextInvoiceId:'Generated on save',
     unreadCount:data.notifications.filter((item) => !item.read).length,
+    refreshOperations:refresh,
     markRead,
     markAllRead,
     publishShipmentUpdate,
     saveManifest,
+    updateManifestExpectedArrival,
     removeManifestLine,
     savePickupBooking,
     removePickupBooking,
@@ -2523,6 +3196,7 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
     markAllRead,
     markRead,
     publishShipmentUpdate,
+    refresh,
     recordInflow,
     recordPayment,
     recordPurchase,
@@ -2531,6 +3205,7 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
     reportCargoIssue,
     resolveCargoIssue,
     saveManifest,
+    updateManifestExpectedArrival,
     savePickupBooking,
     saveServicePrice,
     setPickupBookingStatus,
@@ -2544,5 +3219,23 @@ export function LiveOperationsProvider({ children }: { children: ReactNode }) {
     voidReceipt,
   ])
 
-  return <OperationsContext.Provider value={value}>{children}</OperationsContext.Provider>
+  const conflictLabel = currentConfirmation?.review.conflictingUserName
+    ? `${currentConfirmation.review.conflictingUserName} is already recording it.`
+    : 'Another signed-in session is already recording it.'
+
+  return <OperationsContext.Provider value={value}>
+    {children}
+    <ConfirmDialog
+      open={Boolean(currentConfirmation)}
+      onClose={() => currentConfirmation &&
+        settleOperationConfirmation(currentConfirmation.id, false)}
+      onConfirm={() => currentConfirmation &&
+        settleOperationConfirmation(currentConfirmation.id, true)}
+      title="A matching transaction is already in progress"
+      description={`${conflictLabel} Create another record only if this is genuinely a separate transaction.`}
+      impact={`${currentConfirmation?.review.summary ?? 'Matching business details detected.'}${currentConfirmation?.review.conflictingReference ? ` Existing reference: ${currentConfirmation.review.conflictingReference}.` : ''} Both involved users receive an urgent notification.`}
+      phrase="CONFIRM"
+      confirmLabel="Queue separate transaction"
+    />
+  </OperationsContext.Provider>
 }

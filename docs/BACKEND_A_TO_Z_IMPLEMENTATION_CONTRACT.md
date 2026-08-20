@@ -89,7 +89,7 @@ Remove:
 - warehouse status as a required customer-shipment state;
 - `warehouse:*` permissions created only for those screens.
 
-Keep **basic company inventory** and **cargo item problem cases**; they are separate domains described below. Legacy warehouse endpoints may temporarily return `410 Gone` while clients migrate.
+Keep **cargo item problem cases** under customer-cargo Operations. The separate company Inventory/stock module is retired; legacy stock endpoints must not be called.
 
 ### 3.5 Duplicate pickup registers
 
@@ -220,7 +220,7 @@ Use granular permissions even if roles receive bundles:
 - `credit-note:issue`, `credit-note:apply`
 - `schedule:read`, `schedule:manage`, `pickup:manage`
 - `manifest:read`, `manifest:manage`, `tracking:manage`, `tracking:publish`, `cargo-issue:manage`
-- `supplier:manage`, `purchase:manage`, `inventory:manage`
+- `supplier:manage`, `purchase:manage`
 - `finance:read`, `finance:post`, `finance:reverse`, `accounting:read`, `accounting:adjust`
 - `report:read`, `report:financial`, `report:personal-data`
 - `staff:read`, `staff:manage`, `director:read`
@@ -302,7 +302,7 @@ The client contact register contains only:
 
 ```json
 {
-  "id": "ID-01",
+  "id": "BGL-CUS-K7PX4M2Q9R",
   "name": "Maya Thompson",
   "phone": "+44 7700 900184",
   "email": "maya@example.com",
@@ -316,7 +316,7 @@ The client contact register contains only:
 - `email`: optional; normalize lowercase; empty is `null`, not an empty unique value.
 - `addedAt`: server clock, immutable.
 - `branchId`: derived from active hub; ordinary create requests must not choose it.
-- `id`: server sequence `ID-01`, `ID-02`, …; no `CUS-*` numbers.
+- `id`: internal UUID; expose a separate API-generated, non-enumerable customer reference such as `BGL-CUS-K7PX4M2Q9R`. Never derive it from customer totals.
 - No status and no record owner.
 
 ### 7.2 Uniqueness and matching
@@ -389,15 +389,15 @@ Referral rules:
 11. append audit/outbox events;
 12. commit all or roll back all.
 
-There must never be a shipment without its invoice or an invoice-number gap caused by a failed request unless the number is recorded as a formally voided sequence item.
+There must never be a shipment without its invoice. Public numbers are generated inside the same transaction and are never recycled.
 
 ### 8.2 Numbering
 
-- Invoice and customer shipment ID: `BGL0185INV`.
+- Invoice and customer shipment public reference: `BGL483926175104INV`.
 - Pattern: `^BGL\d{4,}INV$`.
-- `BGL` and `INV` never change; the numeric middle increases globally.
-- Allocate with a database sequence/locking strategy safe across multiple API nodes.
-- Imported historic numbers reserve their values and advance the live sequence past the highest valid number.
+- `BGL` and `INV` never change; new records use a cryptographically random 12-digit middle that does not expose record counts.
+- Generate in the API, collision-check, and rely on the database unique index as the final multi-node concurrency guarantee.
+- Imported historic numbers retain their original immutable values.
 - Invoice number is immutable and absent from update DTOs.
 
 ### 8.3 Create request
@@ -550,8 +550,8 @@ After financial posting, do not rewrite history. Use:
 
 ### 9.3 Payments and receipts
 
-- Receipt number: `BGL{sequence}RCT`.
-- Financial transaction number: `BGL{sequence}TXN`.
+- Receipt number: `BGL{12 random digits}RCT`.
+- Financial transaction number: `BGL{12 random digits}TXN`.
 - One payment can create one receipt; partial invoices can have several receipts.
 - Receipt stores invoice, client, branch, currency, amount, method, reference, received time and received-by staff.
 - Issued receipt is immutable.
@@ -664,7 +664,7 @@ A manifest is the shared Air or Sea shipment/load. Customers' already-invoiced s
 Manifest fields:
 
 - immutable internal UUID;
-- server manifest number, for example `BGL00000285MNF`;
+- non-enumerable server manifest number, for example `BGL483926175104MNF`;
 - editable unique `shipmentName` shown as shipment ID/title;
 - optional editable carrier/shipment booking reference;
 - manifest business date;
@@ -952,31 +952,15 @@ Endpoints:
 
 Financial totals are server-calculated, branch-scoped and grouped by currency.
 
-## 18. Basic inventory
+## 18. Retired company inventory
 
-Inventory is minimal company stock, not customer cargo and not a warehouse operations module.
+The separate company stock module is outside the current product scope.
 
-Fields:
-
-- item ID/SKU, name, category and unit;
-- branch and simple location text;
-- on-hand, reserved and available quantity;
-- reorder point;
-- optional supplier and unit cost/currency;
-- derived LowStock/OutOfStock indicator, not a manually edited status.
-
-Movements: StockIn, StockOut, Adjustment, Reserve, Release. Cross-hub transfer uses paired out/in movements and approval; it must not merge branch quantities.
-
-Endpoints:
-
-- `GET/POST /api/inventory/items`
-- `GET/PATCH /api/inventory/items/{id}`
-- `GET /api/inventory/summary`
-- `GET/POST /api/inventory/movements`
-- `POST /api/inventory/transfers`
-- `GET /api/inventory/items/{id}/history`
-
-Use database constraints and atomic increments; never accept a new balance calculated by the browser.
+- Do not expose or call `/api/inventory`.
+- Purchases record company goods and service spend without creating stock balances or receiving-ledger entries.
+- Packaging and shipment prices stay under Sales pricing.
+- Customer cargo warehouse state and movement stay under Operations; they are not company inventory.
+- Historical schema artifacts may remain only in old migrations. The forward migration `20260811062126_RetireInventoryModule` removes the active inventory tables and purchase receiving columns.
 
 ## 19. Finance
 

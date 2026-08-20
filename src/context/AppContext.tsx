@@ -1,14 +1,29 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { BranchId, Currency } from '../types'
 import { useAuth } from './AuthContext'
-import { branchCurrencies, branchIdFromText } from '../lib/branch-scope'
+import { branchCurrencies, branchIdFromText, defaultOperatingBranch, operatingBranchOrder, type OperatingBranchId } from '../lib/branch-scope'
 import { apiClient, userFacingError } from '../lib/api-client'
+import type { ReportingPeriod } from '../lib/reporting-period'
 
 interface ToastMessage {
   id: number
   title: string
   detail?: string
   tone?: 'success' | 'warning' | 'danger'
+  presentation?: 'modal' | 'toast'
+  reference?: string
+  referenceLabel?: string
+  summary?: string
+}
+
+export interface SuccessAcknowledgement {
+  id: number
+  title: string
+  description: string
+  eyebrow?: string
+  reference?: string
+  referenceLabel?: string
+  summary?: string
 }
 
 interface AppContextValue {
@@ -16,17 +31,38 @@ interface AppContextValue {
   setBranch: (branch: BranchId) => void
   canSwitchBranch: boolean
   assignedBranch: BranchId
-  availableBranches: BranchId[]
+  availableBranches: OperatingBranchId[]
   currency: Currency
   setCurrency: (currency: Currency) => void
-  period: string
-  setPeriod: (period: string) => void
+  period: ReportingPeriod
+  setPeriod: (period: ReportingPeriod) => void
   toasts: ToastMessage[]
   notify: (message: Omit<ToastMessage, 'id'>) => void
   dismissToast: (id: number) => void
+  successAcknowledgement: SuccessAcknowledgement | null
+  showSuccessAcknowledgement: (message: Omit<SuccessAcknowledgement, 'id'>) => void
+  dismissSuccessAcknowledgement: () => void
 }
 
 const AppContext = createContext<AppContextValue | null>(null)
+
+export function shouldShowSuccessAcknowledgement(
+  tone?: ToastMessage['tone'],
+  presentation?: ToastMessage['presentation'],
+) {
+  return tone !== 'danger' && tone !== 'warning' && presentation !== 'toast'
+}
+
+export function enqueueSuccessAcknowledgement(
+  current: SuccessAcknowledgement[],
+  next: SuccessAcknowledgement,
+) {
+  return [...current, next]
+}
+
+export function advanceSuccessAcknowledgement(current: SuccessAcknowledgement[]) {
+  return current.slice(1)
+}
 
 function getPreference<T>(key: string, fallback: T): T {
   try {
@@ -38,49 +74,85 @@ function getPreference<T>(key: string, fallback: T): T {
 
 export function AppProvider({ children }: { children: ReactNode }) {
   const { user } = useAuth()
-  const [branchState, setBranchState] = useState<BranchId>(() => getPreference('bigsam:branch-preference', 'all'))
-  const [currencyState, setCurrencyState] = useState<Currency>(() => getPreference('bigsam:currency-preference', 'GBP'))
-  const [period, setPeriod] = useState('This month')
+  const [branchState, setBranchState] = useState<OperatingBranchId>(() =>
+    branchIdFromText(getPreference('bigsam:branch-preference', defaultOperatingBranch)) ?? defaultOperatingBranch)
+  const [period, setPeriod] = useState<ReportingPeriod>('This month')
   const [toasts, setToasts] = useState<ToastMessage[]>([])
+  const [successAcknowledgements, setSuccessAcknowledgements] = useState<SuccessAcknowledgement[]>([])
+  const acknowledgementSequence = useRef(0)
   const lastUnexpectedError = useRef({ detail:'', at:0 })
 
-  const canSwitchBranch = user?.role === 'SuperAdmin' || user?.role === 'Administrator'
-  const assignedBranch: BranchId = branchIdFromText(user?.branch) ?? 'all'
-  const availableBranches = user?.branches?.length
-    ? user.branches
-    : [assignedBranch]
-  const effectiveBranch = canSwitchBranch && availableBranches.includes(branchState)
+  const canSwitchBranch = user?.role === 'MD'
+  const assignedBranch = branchIdFromText(user?.branch) ??
+    user?.branches.map((item) => branchIdFromText(item)).find((item): item is OperatingBranchId => item !== null) ??
+    defaultOperatingBranch
+  const availableBranches = useMemo<OperatingBranchId[]>(() => {
+    if (!user) return [defaultOperatingBranch]
+    if (!canSwitchBranch) return [assignedBranch]
+    const memberships = new Set(user.branches.map((item) => branchIdFromText(item)).filter(Boolean))
+    const branches = operatingBranchOrder.filter((item) => memberships.has(item))
+    return branches.length ? branches : [assignedBranch]
+  }, [assignedBranch, canSwitchBranch, user])
+  const effectiveBranch = availableBranches.includes(branchState)
     ? branchState
-    : assignedBranch === 'all' && user?.role === 'Administrator'
-      ? availableBranches.find((item) => item !== 'all') ?? 'manchester'
+    : availableBranches.includes(defaultOperatingBranch)
+      ? defaultOperatingBranch
       : assignedBranch
-  const effectiveCurrency = effectiveBranch === 'all' ? currencyState : branchCurrencies[effectiveBranch]
+  const effectiveCurrency = branchCurrencies[effectiveBranch]
 
   useEffect(() => {
     apiClient.setActiveBranch(effectiveBranch)
   }, [effectiveBranch])
 
+  useEffect(() => {
+    if (!user || branchState === effectiveBranch) return
+    setBranchState(effectiveBranch)
+    try { localStorage.setItem('bigsam:branch-preference', effectiveBranch) } catch { /* Storage may be unavailable. */ }
+  }, [branchState, effectiveBranch, user])
+
   const setBranch = useCallback((branch: BranchId) => {
-    if (!canSwitchBranch || !availableBranches.includes(branch)) return
+    if (!canSwitchBranch || branch === 'all' || !availableBranches.includes(branch)) return
+    // Update the API request scope before publishing the React state. Pages
+    // start their own queries as soon as the selected hub changes; waiting for
+    // the effect above can otherwise send the first request to the previous hub.
+    apiClient.setActiveBranch(branch)
     setBranchState(branch)
-    localStorage.setItem('bigsam:branch-preference', branch)
+    try { localStorage.setItem('bigsam:branch-preference', branch) } catch { /* Storage may be unavailable. */ }
   }, [availableBranches, canSwitchBranch])
 
-  const setCurrency = useCallback((currency: Currency) => {
-    if (effectiveBranch !== 'all') return
-    setCurrencyState(currency)
-    localStorage.setItem('bigsam:currency-preference', currency)
-  }, [effectiveBranch])
+  const setCurrency = useCallback((_currency: Currency) => {
+    // Currency is fixed by the selected hub and cannot be changed independently.
+  }, [])
 
   const dismissToast = useCallback((id: number) => {
     setToasts((current) => current.filter((toast) => toast.id !== id))
   }, [])
 
+  const showSuccessAcknowledgement = useCallback((message: Omit<SuccessAcknowledgement, 'id'>) => {
+    acknowledgementSequence.current += 1
+    const id = Date.now() * 1_000 + acknowledgementSequence.current
+    setSuccessAcknowledgements((current) => enqueueSuccessAcknowledgement(current, { ...message, id }))
+  }, [])
+
+  const dismissSuccessAcknowledgement = useCallback(() => {
+    setSuccessAcknowledgements(advanceSuccessAcknowledgement)
+  }, [])
+
   const notify = useCallback((message: Omit<ToastMessage, 'id'>) => {
+    if (shouldShowSuccessAcknowledgement(message.tone, message.presentation)) {
+      showSuccessAcknowledgement({
+        title:message.title,
+        description:message.detail ?? 'The action completed successfully.',
+        reference:message.reference,
+        referenceLabel:message.referenceLabel,
+        summary:message.summary,
+      })
+      return
+    }
     const id = Date.now()
     setToasts((current) => [...current.slice(-2), { ...message, id }])
     window.setTimeout(() => dismissToast(id), message.tone === 'danger' ? 7_500 : 4_200)
-  }, [dismissToast])
+  }, [dismissToast, showSuccessAcknowledgement])
 
   useEffect(() => {
     const report = (reason: unknown) => {
@@ -105,6 +177,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, [notify])
 
+  const successAcknowledgement = successAcknowledgements[0] ?? null
   const value = useMemo(() => ({
     branch: effectiveBranch,
     setBranch,
@@ -118,7 +191,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
     toasts,
     notify,
     dismissToast,
-  }), [assignedBranch, availableBranches, canSwitchBranch, dismissToast, effectiveBranch, effectiveCurrency, notify, period, setBranch, setCurrency])
+    successAcknowledgement,
+    showSuccessAcknowledgement,
+    dismissSuccessAcknowledgement,
+  }), [assignedBranch, availableBranches, canSwitchBranch, dismissSuccessAcknowledgement, dismissToast, effectiveBranch, effectiveCurrency, notify, period, setBranch, setCurrency, showSuccessAcknowledgement, successAcknowledgement])
 
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>
 }

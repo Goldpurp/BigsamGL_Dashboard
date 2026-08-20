@@ -2,6 +2,7 @@ import { ExternalLink, LoaderCircle, MapPin } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { useApp } from '../context/AppContext'
 import { apiClient } from '../lib/api-client'
+import { createUuid } from '../lib/uuid'
 
 interface AddressSuggestion {
   placeId: string
@@ -69,7 +70,7 @@ export function AddressAutocomplete({
   const [open, setOpen] = useState(false)
   const [activeIndex, setActiveIndex] = useState(0)
   const [message, setMessage] = useState('')
-  const [sessionToken, setSessionToken] = useState(() => crypto.randomUUID())
+  const [sessionToken, setSessionToken] = useState(createUuid)
   const selectedText = useRef('')
   const countryKey = countryCodes.map((code) =>
     code.trim().toUpperCase()).filter((code) => code.length === 2).sort().join(',')
@@ -156,7 +157,7 @@ export function AddressAutocomplete({
       })
     } finally {
       setLoading(false)
-      setSessionToken(crypto.randomUUID())
+      setSessionToken(createUuid())
     }
   }
 

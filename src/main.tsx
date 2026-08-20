@@ -9,6 +9,8 @@ import { OperationsProvider } from './context/OperationsProvider'
 import { BusinessOperationsProvider } from './context/BusinessOperationsProvider'
 import App from './App'
 import { AppErrorBoundary } from './components/AppErrorBoundary'
+import { QuietDataSync } from './components/QuietDataSync'
+import { QUIET_DATA_REFRESH_INTERVAL_MS } from './lib/quiet-data-sync'
 import './index.css'
 
 const queryClient = new QueryClient({
@@ -20,7 +22,10 @@ const queryClient = new QueryClient({
         const status = (error as { problem?: { status?: number } })?.problem?.status
         return !status || (status >= 500 && failureCount < 2)
       },
-      refetchOnWindowFocus: false,
+      refetchInterval: QUIET_DATA_REFRESH_INTERVAL_MS,
+      refetchIntervalInBackground: false,
+      refetchOnWindowFocus: true,
+      refetchOnReconnect: true,
     },
     mutations: { retry: false },
   },
@@ -32,6 +37,7 @@ createRoot(document.getElementById('root')!).render(
       <BrowserRouter>
         <AuthProvider>
           <AppProvider>
+            <QuietDataSync/>
             <ExchangeRateProvider>
               <OperationsProvider>
                 <BusinessOperationsProvider>

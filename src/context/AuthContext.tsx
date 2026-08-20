@@ -1,13 +1,13 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ApiProblem, apiClient } from '../lib/api-client'
-import { branchIdFromText, type OperatingBranchId } from '../lib/branch-scope'
+import { branchIdFromText, defaultOperatingBranch, operatingBranchOrder, type OperatingBranchId } from '../lib/branch-scope'
 import type { UserRole } from '../types'
 import type { BranchId } from '../types'
 
 export type Permission =
   | 'overview:view' | 'sales:view' | 'sales:manage' | 'bookings:view' | 'operations:view' | 'operations:manage'
   | 'customers:view' | 'finance:view' | 'finance:approve' | 'accounting:view' | 'workforce:view' | 'workforce:manage'
-  | 'purchases:view' | 'purchases:manage' | 'inventory:view' | 'inventory:manage' | 'contacts:view' | 'contacts:manage'
+  | 'purchases:view' | 'purchases:manage' | 'contacts:view' | 'contacts:manage'
   | 'governance:view' | 'schedule:view' | 'schedule:manage' | 'integrations:view' | 'audit:view' | 'settings:view' | 'settings:manage' | 'data:manage' | 'reports:view'
 
 export interface AuthUser {
@@ -26,7 +26,7 @@ export interface AuthUser {
 interface ApiSession {
   accessToken: string
   accessTokenExpiresAt: string
-  user: { id: string; fullName: string; email: string; role: UserRole | number; emailVerified: boolean; mustChangePassword: boolean }
+  user: { id: string; fullName: string; email: string; role: UserRole | number | string; emailVerified: boolean; mustChangePassword: boolean }
 }
 
 interface ApiMe {
@@ -47,7 +47,9 @@ interface AuthContextValue {
   defaultPath: string
 }
 
-const roleOrder: UserRole[] = ['SuperAdmin', 'Administrator', 'OperationsManager', 'SalesManager', 'FinanceManager', 'Staff']
+const numericRoles: Record<number, UserRole> = {
+  0:'MD', 1:'Manager', 2:'Secretary', 3:'LogisticsTeam', 4:'Supervisor',
+}
 
 const permissionClaims: Record<Permission, string[]> = {
   'overview:view':['overview:read'],
@@ -62,49 +64,70 @@ const permissionClaims: Record<Permission, string[]> = {
   'accounting:view':['accounting:read'],
   'workforce:view':['staff:read'],
   'workforce:manage':['staff:manage'],
-  'purchases:view':['purchase:manage'],
+  'purchases:view':['purchase:read','purchase:manage'],
   'purchases:manage':['purchase:manage'],
-  'inventory:view':['inventory:manage'],
-  'inventory:manage':['inventory:manage'],
-  'contacts:view':['client:read','supplier:manage','director:read'],
+  'contacts:view':['client:read','supplier:read','supplier:manage','director:read'],
   'contacts:manage':['client:update','supplier:manage'],
   'governance:view':['director:read'],
   'schedule:view':['schedule:read'],
   'schedule:manage':['schedule:manage'],
   'integrations:view':['integration:manage'],
   'audit:view':['audit:read'],
-  'settings:view':['admin:manage'],
+  'settings:view':['settings:read','admin:manage'],
   'settings:manage':['admin:manage'],
   'data:manage':['import:manage'],
   'reports:view':['report:read','report:financial','report:personal-data'],
 }
 
+export function hasApiPermission(apiPermissions: readonly string[], permission: Permission) {
+  return permissionClaims[permission].some((claim) => apiPermissions.includes(claim))
+}
+
 const defaultPaths: Record<UserRole, string> = {
-  SuperAdmin: '/overview', Administrator: '/admin', OperationsManager: '/operations/shipments',
-  SalesManager: '/sales/invoices', FinanceManager: '/finance/transactions', Staff: '/overview',
+  MD: '/overview', Manager: '/overview', Supervisor: '/overview', Secretary: '/overview',
+  LogisticsTeam: '/overview',
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null)
 
+function normalizeRole(value: ApiSession['user']['role']): UserRole {
+  if (typeof value === 'number') return numericRoles[value] ?? 'LogisticsTeam'
+  if (value === 'MD' || value === 'Manager' || value === 'Supervisor' ||
+      value === 'Secretary' || value === 'LogisticsTeam') return value
+  if (value === 'Admin' || value === 'SuperAdmin' || value === 'Administrator') return 'MD'
+  if (value === 'Receptionist') return 'Secretary'
+  if (value === 'OperationsManager' || value === 'SalesManager' || value === 'FinanceManager') return 'Manager'
+  if (value === 'Staff' || value === 'Operator') return 'LogisticsTeam'
+  return 'LogisticsTeam'
+}
+
 function normalizeApiMe(me: ApiMe): AuthUser {
-  const role = typeof me.user.role === 'number' ? roleOrder[me.user.role] : me.user.role
-  const canUseAllBranches = role === 'SuperAdmin' || me.allBranches
+  const role = normalizeRole(me.user.role)
   const active = me.branchMemberships.find((item) => item.branchId === me.activeBranch)
     ?? me.branchMemberships.find((item) => item.isPrimary)
     ?? me.branchMemberships[0]
   return {
     id:me.user.id, fullName:me.user.fullName, email:me.user.email, role,
-    branch:canUseAllBranches ? 'All branches' : (active?.name ?? me.activeBranch),
+    branch:active?.name ?? me.activeBranch ?? 'Manchester',
     employeeNumber:me.employeeNumber || 'Not assigned',
     emailVerified:me.user.emailVerified, mustChangePassword:me.user.mustChangePassword,
     apiPermissions:me.permissions,
-    branches:[
-      ...(canUseAllBranches ? ['all' as const] : []),
-      ...me.branchMemberships.map((item) => branchIdFromText(item.branchId) ??
-        branchIdFromText(item.name)).filter((item): item is OperatingBranchId =>
-          item !== null),
-    ],
+    branches:operatingBranchOrder.filter((branch) => me.branchMemberships.some((item) =>
+      (branchIdFromText(item.branchId) ?? branchIdFromText(item.name)) === branch)),
   }
+}
+
+function storedBranchPreference(): OperatingBranchId | null {
+  try {
+    const value = localStorage.getItem('bigsam:branch-preference')
+    return branchIdFromText(value)
+  } catch {
+    return null
+  }
+}
+
+function persistBranchPreference(branch: BranchId) {
+  try { localStorage.setItem('bigsam:branch-preference', branch) } catch { /* Storage may be unavailable. */ }
 }
 
 async function loadApiUser(session: ApiSession) {
@@ -112,7 +135,28 @@ async function loadApiUser(session: ApiSession) {
   // The assigned branch is part of /auth/me. Do not send a speculative
   // all-branches scope before that identity has been resolved.
   apiClient.setActiveBranch(null)
-  return normalizeApiMe(await apiClient.request<ApiMe>('/api/auth/me'))
+  const me = await apiClient.request<ApiMe>('/api/auth/me')
+  const nextUser = normalizeApiMe(me)
+  const assignedBranch = branchIdFromText(me.activeBranch)
+    ?? branchIdFromText(nextUser.branch)
+    ?? nextUser.branches[0]
+    ?? null
+  const preferredBranch = storedBranchPreference()
+  const defaultAdminBranch = nextUser.branches.includes(defaultOperatingBranch)
+    ? defaultOperatingBranch
+    : assignedBranch
+  const activeBranch = nextUser.role === 'MD'
+    ? preferredBranch && nextUser.branches.includes(preferredBranch)
+      ? preferredBranch
+      : defaultAdminBranch
+    : assignedBranch
+
+  // Set the resolved scope synchronously before publishing the user. Child
+  // providers start loading as soon as the user exists, so a later effect is
+  // too late and can leak the previous staff member's branch into requests.
+  apiClient.setActiveBranch(activeBranch)
+  if (activeBranch) persistBranchPreference(activeBranch)
+  return nextUser
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
@@ -123,6 +167,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const logout = useCallback(async () => {
     try { await apiClient.request<void>('/api/auth/logout', { method:'POST', body:'{}' }) } catch { /* Always clear the local session. */ }
     apiClient.setAccessToken(null)
+    apiClient.setActiveBranch(null)
     setUser(null)
   }, [])
 
@@ -156,7 +201,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } catch (error) {
       if (error instanceof ApiProblem) {
         if (error.problem.status === 401) throw new Error('Login was not accepted. Check the email and password.')
-        if (error.problem.status === 403) throw new Error('This account is not allowed to open this dashboard. Please contact a Super Admin.')
+        if (error.problem.status === 403) throw new Error('This account is not allowed to open this dashboard. Please contact the MD.')
         if (error.problem.status >= 500) throw new Error('The login service is not available right now. Please try again or contact the API team.')
         throw new Error(error.problem.detail ?? error.problem.title ?? 'Login failed. Please check the details and try again.')
       }
@@ -165,7 +210,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const hasPermission = useCallback((permission: Permission) => Boolean(user &&
-    permissionClaims[permission].some((claim) => user.apiPermissions.includes(claim))), [user])
+    hasApiPermission(user.apiPermissions, permission)), [user])
   const value = useMemo(() => ({ user, ready, login, logout, hasPermission, defaultPath:user ? defaultPaths[user.role] : '/login' }), [hasPermission, login, logout, ready, user])
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
 }

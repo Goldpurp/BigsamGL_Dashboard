@@ -25,7 +25,7 @@ export default function NotificationsPage() {
         </button>
       })}
       {!visible.length && <EmptyState icon={<Bell size={20}/>} eyebrow={notifications.length ? 'No filter results':'Inbox clear'} title={notifications.length ? 'No updates match this filter':'No updates yet'} description={notifications.length ? 'Choose All or another update type.':'Shipment, sales, approval and security updates will appear here automatically.'}/>} 
-      {visible.length > 0 && <Pagination {...pages} itemLabel="updates"/>}
+      <Pagination {...pages} itemLabel="updates"/>
     </Card>
     <div className="mt-3 flex flex-wrap items-center gap-2 text-[10px] text-slate-500"><StatusPill tone="green">Live in workspace</StatusPill><span>Shipment updates created in Operations appear here straight away.</span></div>
   </>

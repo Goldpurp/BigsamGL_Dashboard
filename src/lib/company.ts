@@ -94,16 +94,22 @@ export function documentBranchLabel(branch: BranchId | OperatingBranchId | 'all'
   return branch === 'all' ? 'All branches' : branchName(branch)
 }
 
-export function documentIssuerFromRows(rows: Array<Record<string, unknown>>) {
+export function documentIssuerFromRows(
+  rows: Array<Record<string, unknown>>,
+  requiredScope: OperatingBranchId,
+) {
   const branches = new Set(
     rows
       .map((row) => row.Branch ?? row.branch ?? row.IssuerBranch ?? row['Issuer Branch'] ?? row.Hub ?? row.hub)
       .map((value) => documentBranchFromValue(typeof value === 'string' ? value : String(value ?? '')))
       .filter((value): value is OperatingBranchId => value !== 'all'),
   )
-  if (branches.size === 1) {
-    const [branch] = Array.from(branches)
-    return { scope: branch as OperatingBranchId | 'all', branch: branchDocumentInfo[branch] }
+  if (branches.size > 1) {
+    throw new Error('This download contains records from more than one hub. Select one hub and try again.')
   }
-  return { scope: 'all' as const, branch: null }
+  const rowScope = Array.from(branches)[0]
+  if (rowScope && rowScope !== requiredScope) {
+    throw new Error('The records do not belong to the selected hub. Refresh the page before downloading.')
+  }
+  return { scope: requiredScope, branch: branchDocumentInfo[requiredScope] }
 }

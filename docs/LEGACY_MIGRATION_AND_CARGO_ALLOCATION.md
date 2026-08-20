@@ -64,7 +64,7 @@ The server must enforce the issuer currency:
 - Lagos → NGN
 - Guangzhou → CNY
 
-New company invoice numbers still come from the atomic `BGL0000INV` sequence. Imported historical numbers are preserved but must remain unique. Once an invoice is issued, its number, client, issuer and currency remain immutable. Editable financial fields use optimistic concurrency (`rowVersion`) and create an immutable before/after audit event.
+New company invoice numbers come from the API as atomic, cryptographically random `BGL{12 digits}INV` references. Imported historical numbers are preserved but must remain unique. Once an invoice is issued, its number, client, issuer and currency remain immutable. Editable financial fields use optimistic concurrency (`rowVersion`) and create an immutable before/after audit event.
 
 Recommended endpoints:
 
@@ -106,4 +106,3 @@ Recommended endpoints:
 - `POST /api/operations/cargo-allocations/{allocationId}/cancel`
 
 Use foreign keys to invoices, clients and optional shipments. Keep an indexed current-allocation view for daily work and immutable allocation events for history. If split cargo is introduced later, use allocation lines with piece count, weight and volume instead of changing the invoice model.
-

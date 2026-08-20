@@ -1,3 +1,5 @@
+import { AppSelect } from './AppSelect'
+import { useIsFetching } from '@tanstack/react-query'
 import { AnimatePresence, motion } from 'motion/react'
 import { BrandMark } from './BrandLogo'
 import {
@@ -9,6 +11,7 @@ import {
   ChevronDown,
   ChevronRight,
   CircleAlert,
+  CircleCheck,
   CircleHelp,
   CircleUserRound,
   ContactRound,
@@ -17,12 +20,16 @@ import {
   FileText,
   Gauge,
   Landmark,
+  LoaderCircle,
+  LockKeyhole,
   LogOut,
+  MapPin,
   Menu,
   PackageSearch,
   ReceiptText,
   Search,
   Send,
+  Megaphone,
   Settings2,
   ShieldCheck,
   Ship,
@@ -31,7 +38,6 @@ import {
   UserCog,
   Users,
   WalletCards,
-  Warehouse,
   Wifi,
   X,
 } from 'lucide-react'
@@ -41,12 +47,55 @@ import { useApp } from '../context/AppContext'
 import { useAuth, type Permission } from '../context/AuthContext'
 import { useOperations } from '../context/OperationsContext'
 import { useBusinessOperations } from '../context/BusinessOperationsContext'
-import { branchCurrency } from '../context/ExchangeRateContext'
 import { cn, safeRecordRef } from '../lib/format'
-import type { BranchId, Currency, NavItem, UserRole } from '../types'
-import { Button, ConfirmDialog, Drawer, EmptyState } from './ui'
+import type { BranchId, NavItem, UserRole } from '../types'
+import { branchHubCode, branchHubCodes, defaultOperatingBranch, type OperatingBranchId } from '../lib/branch-scope'
+import { reportingPeriods, type ReportingPeriod } from '../lib/reporting-period'
+import { Avatar, Button, ConfirmDialog, Drawer, EmptyState, SuccessDialog } from './ui'
+import { ActiveUsersWatch } from './ActiveUsersWatch'
 
 type ShellNavItem = NavItem & { permission?: Permission }
+
+const navigationHelp: Record<string, string> = {
+  '/overview': 'Review today\'s sales, shipment, finance and workforce position.',
+  '/sales/invoices': 'Create, review and update customer invoices.',
+  '/sales/quotations': 'Prepare quotations and convert accepted offers into shipments.',
+  '/sales/receipts': 'Review payments and receipts linked to invoices.',
+  '/sales/pricing': 'Manage published Air and Sea service prices.',
+  '/shipments': 'Create customer shipments and manage their invoice-linked records.',
+  '/schedule/calendar': 'Review every pickup, meeting and maintenance appointment.',
+  '/schedule/pickups': 'Book and manage customer collection appointments.',
+  '/schedule/meetings': 'Plan and review company leadership meetings.',
+  '/schedule/maintenance': 'Plan equipment and facility maintenance.',
+  '/operations/tracking': 'Update cargo movements and publish client tracking events.',
+  '/operations/manifests': 'Create dated route manifests and manage their shipments.',
+  '/operations/item-issues': 'Report, investigate and resolve missing, damaged or mismatched shipment items.',
+  '/customers': 'Review each client\'s shipment, payment and loyalty history.',
+  '/contacts/clients': 'Manage the company client contact directory.',
+  '/contacts/suppliers': 'Manage supplier and service-provider contacts.',
+  '/contacts/directors': 'Manage protected company director profiles.',
+  '/purchases/goods': 'Record goods purchased by the company.',
+  '/purchases/services': 'Record services purchased by the company.',
+  '/purchases/payments': 'Review payments made for company purchases.',
+  '/finance/overview': 'See invoices, money received, money spent and amounts still due.',
+  '/finance/transactions': 'See every credit (money received) and debit (money spent).',
+  '/finance/payments': 'See all money received by the company.',
+  '/finance/expenses': 'See purchases and other money spent by the company.',
+  '/accounting/accounts': 'See the total in each company account.',
+  '/accounting/journals': 'See where money was received, paid, earned or recorded as a balance.',
+  '/accounting/trial-balance': 'Check that total debits and total credits are equal.',
+  '/accounting/vat-return': 'See the UK VAT collected and paid for selected dates.',
+  '/accounting/suppliers': 'See supplier bills and amounts still owed.',
+  '/workforce/directory': 'Manage staff profiles, roles and dashboard access.',
+  '/reports': 'Open every operational and management report in one library.',
+  '/admin': 'Create, suspend and manage staff accounts.',
+  '/admin/data': 'Import, export and manage company data.',
+  '/integrations': 'Manage tracking, maps, email and other service connections.',
+  '/communications': 'Send official emails to clients and manifest groups.',
+  '/website-promotions': 'Choose the advert visitors see when the website opens.',
+  '/audit': 'Review who changed each record, when and from where.',
+  '/settings': 'Manage company, branch and dashboard settings.',
+}
 
 const navItems: ShellNavItem[] = [
   { label: 'Overview', path: '/overview', icon: Gauge, permission: 'overview:view' },
@@ -66,10 +115,7 @@ const navItems: ShellNavItem[] = [
   { label: 'Operations', path: '/operations/tracking', icon: Boxes, permission: 'operations:view', children: [
     { label: 'Tracking', path: '/operations/tracking' },
     { label: 'Manifests', path: '/operations/manifests' },
-  ] },
-  { label: 'Inventory', path: '/inventory/stock', icon: Warehouse, permission: 'inventory:view', children: [
-    { label: 'Stock balances', path: '/inventory/stock' },
-    { label: 'Stock in & out', path: '/inventory/history' },
+    { label: 'Item issues', path: '/operations/item-issues' },
   ] },
   { label: 'Customers', path: '/customers', icon: Users, permission: 'customers:view' },
   { label: 'Contacts', path: '/contacts/clients', icon: ContactRound, permission: 'contacts:view', children: [
@@ -78,59 +124,43 @@ const navItems: ShellNavItem[] = [
     { label: 'Directors', path: '/contacts/directors' },
   ] },
   { label: 'Purchases', path: '/purchases/goods', icon: ShoppingCart, permission: 'purchases:view', children: [
-    { label: 'Goods bought', path: '/purchases/goods' },
-    { label: 'Services bought', path: '/purchases/services' },
+    { label: 'Goods purchases', path: '/purchases/goods' },
+    { label: 'Service purchases', path: '/purchases/services' },
     { label: 'Payments', path: '/purchases/payments' },
-    { label: 'Suppliers', path: '/purchases/suppliers' },
   ] },
   { label: 'Finance', path: '/finance/overview', icon: WalletCards, permission: 'finance:view', children: [
     { label: 'Overview', path: '/finance/overview' },
-    { label: 'Transactions', path: '/finance/transactions' },
-    { label: 'All money received', path: '/finance/payments' },
+    { label: 'Credits and debits', path: '/finance/transactions' },
+    { label: 'Money received', path: '/finance/payments' },
     { label: 'Company costs', path: '/finance/expenses' },
   ] },
   { label: 'Accounting', path: '/accounting/accounts', icon: Landmark, permission: 'accounting:view', children: [
-    { label: 'Accounts', path: '/accounting/accounts' },
-    { label: 'Journals', path: '/accounting/journals' },
-    { label: 'Trial balance', path: '/accounting/trial-balance' },
-    { label: 'Suppliers & bills', path: '/accounting/suppliers' },
+    { label: 'Account totals', path: '/accounting/accounts' },
+    { label: 'Money movement records', path: '/accounting/journals' },
+    { label: 'Balance check', path: '/accounting/trial-balance' },
+    { label: 'UK VAT summary', path: '/accounting/vat-return' },
+    { label: 'Supplier bills', path: '/accounting/suppliers' },
   ] },
   { label: 'Workforce', path: '/workforce/directory', icon: BriefcaseBusiness, permission: 'workforce:view' },
-  { label: 'Reports', path: '/reports/sales', icon: FileText, permission: 'reports:view', children: [
-    { label: 'Sales reports', path: '/reports/sales' },
-    { label: 'Purchase reports', path: '/reports/purchases' },
-    { label: 'Inventory reports', path: '/reports/stock' },
-    { label: 'Contact reports', path: '/reports/contacts' },
-    { label: 'Schedule reports', path: '/reports/schedule' },
-    { label: 'People reports', path: '/reports/people' },
-    { label: 'Operations reports', path: '/reports/operations' },
-    { label: 'Finance reports', path: '/reports/finance' },
-  ] },
+  { label: 'Reports', path: '/reports', icon: FileText, permission: 'reports:view' },
 ]
 
 const controlItems: ShellNavItem[] = [
-  { label: 'Admin tools', path: '/admin', icon: UserCog, roles: ['SuperAdmin', 'Administrator'] },
+  { label: 'Admin tools', path: '/admin', icon: UserCog, roles: ['MD'] },
   { label: 'Data management', path: '/admin/data', icon: Database, permission: 'data:manage' },
   { label: 'Connections', path: '/integrations', icon: Wifi, permission: 'integrations:view' },
   { label: 'Email broadcasts', path: '/communications', icon: Send, permission: 'settings:manage' },
-  { label: 'Change history', path: '/audit', icon: FileClock, permission: 'audit:view' },
+  { label: 'Website adverts', path: '/website-promotions', icon: Megaphone, permission: 'settings:manage' },
+  { label: 'Log', path: '/audit', icon: FileClock, permission: 'audit:view' },
   { label: 'Settings', path: '/settings', icon: Settings2, permission: 'settings:view' },
 ]
 
-const branchLabels: Record<BranchId, string> = {
-  all: 'All branches',
-  manchester: 'Manchester, UK',
-  lagos: 'Lagos, Nigeria',
-  guangzhou: 'Guangzhou, China',
-}
-
 const roleLabels: Record<UserRole, string> = {
-  SuperAdmin: 'Super admin',
-  Administrator: 'Admin',
-  OperationsManager: 'Operations manager',
-  SalesManager: 'Sales manager',
-  FinanceManager: 'Finance manager',
-  Staff: 'Staff',
+  MD: 'MD',
+  Manager: 'MANAGER',
+  Supervisor: 'SUPERVISOR',
+  Secretary: 'SECRETARY',
+  LogisticsTeam: 'LOGISTICS TEAM',
 }
 
 type SearchItem = {
@@ -147,12 +177,12 @@ type SearchItem = {
 }
 
 function invoiceSequence(value: string) {
-  return value.match(/^BGL(\d{4})INV$/i)?.[1]
+  return value.match(/^BGL(\d{4,})INV$/i)?.[1]
 }
 
 function invoiceSequenceFromQuery(value: string) {
-  const match = value.trim().match(/^(?:bgl)?(\d{1,4})(?:inv)?$/i)
-  return match ? match[1].padStart(4, '0') : undefined
+  const match = value.trim().match(/^(?:bgl)?(\d{4,})(?:inv)?$/i)
+  return match?.[1]
 }
 
 function trackingTone(status?: string): SearchItem['statusTone'] {
@@ -179,7 +209,6 @@ function SearchItemIcon({ type }: { type: string }) {
   if (type === 'Shipment' || type === 'Cargo allocation' || type === 'Manifest' || type === 'Shipment location') return <Ship size={17} />
   if (type === 'Item issue') return <CircleAlert size={17}/>
   if (type === 'Staff' || type === 'Supplier') return <Users size={17} />
-  if (type === 'Inventory') return <Warehouse size={17}/>
   if (type === 'Purchase order') return <ShoppingCart size={17}/>
   if (type === 'Appointment') return <CalendarRange size={17}/>
   return <Target size={17} />
@@ -200,7 +229,6 @@ function Sidebar({ open, onClose }: { open: boolean; onClose: () => void }) {
     Sales: location.pathname.startsWith('/sales'),
     Schedule: location.pathname.startsWith('/schedule'),
     Operations: location.pathname.startsWith('/operations'),
-    Inventory: location.pathname.startsWith('/inventory'),
     Contacts: location.pathname.startsWith('/contacts'),
     Purchases: location.pathname.startsWith('/purchases'),
     Finance: location.pathname.startsWith('/finance'),
@@ -228,12 +256,13 @@ function Sidebar({ open, onClose }: { open: boolean; onClose: () => void }) {
           }}
           className={cn('nav-item', active && 'active', item.children && 'has-children')}
           aria-expanded={item.children ? Boolean(expanded[item.label]) : undefined}
+          data-tooltip={navigationHelp[item.path] ?? `Open ${item.label}`}
         >
           <Icon size={17} strokeWidth={1.8} />
           <span>{item.label}</span>
           {item.children && <button type="button" className="nav-caret-button" tabIndex={-1} aria-hidden="true"><ChevronRight size={13} className={cn('nav-caret', expanded[item.label] && 'open')} /></button>}
         </NavLink>
-        {item.children && expanded[item.label] && <div className="nav-children">{item.children.filter((child) => child.path !== '/contacts/directors' || hasPermission('governance:view')).map((child) => <NavLink key={child.label} to={child.path} onClick={onClose} className={({ isActive }) => cn('nav-child', isActive && 'active')}>{child.label}</NavLink>)}</div>}
+        {item.children && expanded[item.label] && <div className="nav-children">{item.children.filter((child) => child.path !== '/contacts/directors' || hasPermission('governance:view')).map((child) => <NavLink key={child.label} to={child.path} onClick={onClose} data-tooltip={navigationHelp[child.path] ?? `Open ${child.label}`} className={({ isActive }) => cn('nav-child', isActive && 'active')}>{child.label}</NavLink>)}</div>}
       </div>
     )
   }
@@ -245,10 +274,10 @@ function Sidebar({ open, onClose }: { open: boolean; onClose: () => void }) {
         <div className="nav-scroll">
           <p className="nav-section-label">Work</p>
           {navItems.map(renderItem)}
-          {controlItems.some(canSee) && <p className="nav-section-label">Admin</p>}
+          {controlItems.some(canSee) && <p className="nav-section-label">Company control</p>}
           {controlItems.map(renderItem)}
         </div>
-        <div className="sidebar-footer"><div className="help-card"><div className="help-card-head"><CircleHelp size={16} />Need help?</div><p>Open the team guide or ask an admin.</p></div></div>
+        <div className="sidebar-footer"><div className="help-card"><div className="help-card-head"><CircleHelp size={16} />Need help?</div><p>Open the team guide or ask the MD.</p></div></div>
       </aside>
       {open && <motion.button aria-label="Close navigation" className="mobile-sidebar-backdrop" initial={{ opacity: 0 }} animate={{ opacity: 1 }} onClick={onClose} />}
     </>
@@ -261,7 +290,7 @@ function SearchPalette({ open, onClose }: { open: boolean; onClose: () => void }
   const navigate = useNavigate()
   const { hasPermission } = useAuth()
   const { shipments, customerShipments, manifests, customers, invoices, quotations, cargoIssues, cargoAllocations, transactions, receipts, servicePriceItems, staffMembers } = useOperations()
-  const { suppliers, purchaseOrders, inventoryItems, appointments, partnerContacts } = useBusinessOperations()
+  const { suppliers, purchaseOrders, appointments, partnerContacts } = useBusinessOperations()
   const manifestInvoiceItems = useMemo<SearchItem[]>(() => manifests
     .slice()
     .sort((a, b) => b.manifestDate.localeCompare(a.manifestDate) || b.createdAt.localeCompare(a.createdAt))
@@ -279,8 +308,8 @@ function SearchPalette({ open, onClose }: { open: boolean; onClose: () => void }
         || manifest.updatedAt
         || manifest.createdAt
       const trackingPath = linkedShipment
-        ? `/operations/shipments/${linkedShipment.id}`
-        : `/operations/manifests/${manifest.id}`
+        ? `/operations/shipments/${linkedShipment.trackingNumber}`
+        : `/operations/manifests/${manifest.manifestNumber}`
 
       return manifest.lineItems.map((line) => {
         const shipmentReference = line.shipmentNumber || line.trackingNumber
@@ -300,12 +329,12 @@ function SearchPalette({ open, onClose }: { open: boolean; onClose: () => void }
     }), [manifests, shipments])
   const items = useMemo<SearchItem[]>(() => [
     ...manifestInvoiceItems,
-    ...shipments.map((item) => ({ title: item.trackingNumber, detail: `${item.batch} · ${item.route} · ${item.status}`, type: 'Shipment', path: `/operations/shipments/${item.id}`, permission: 'operations:view' as Permission })),
-    ...manifests.map((item) => ({ title:item.manifestNumber, detail:`${item.batchCode} · ${item.portOfLoading} → ${item.portOfDischarge}`, type:'Manifest', path:`/operations/manifests/${item.id}`, permission:'operations:view' as Permission })),
+    ...shipments.map((item) => ({ title: item.trackingNumber, detail: `${item.batch} · ${item.route} · ${item.status}`, type: 'Shipment', path: `/operations/shipments/${item.trackingNumber}`, permission: 'operations:view' as Permission })),
+    ...manifests.map((item) => ({ title:item.manifestNumber, detail:`${item.batchCode} · ${item.portOfLoading} → ${item.portOfDischarge}`, type:'Manifest', path:`/operations/manifests/${item.manifestNumber}`, permission:'operations:view' as Permission })),
     ...cargoIssues.map((item) => ({ title:item.id, detail:`${item.type} · ${item.trackingNumber} · ${item.status}`, type:'Item issue', path:`/operations/item-issues/${item.id}`, permission:'operations:view' as Permission })),
     ...cargoAllocations.map((item) => ({ title:item.invoiceId, detail:`${item.clientName} · ${item.mode} · ${item.containerNumber || item.airline || item.status}`, type:'Cargo allocation', path:`/operations/allocations?invoice=${item.invoiceId}`, permission:'operations:view' as Permission })),
     ...customerShipments.map((item) => ({ title:item.id, detail:`${item.customer} · ${item.route} · ${item.paymentStatus}`, keywords:invoiceSequence(item.id), invoiceSequence:invoiceSequence(item.id), type:'Customer shipment', path:`/shipments/${item.id}`, permission:'bookings:view' as Permission })),
-    ...customers.map((item) => ({ title: item.name, detail: `${item.clientNumber || 'Client profile'} · ${item.phone}${item.email ? ` · ${item.email}` : ''}`, type: 'Customer', path: `/customers/${item.id}/history`, permission: 'customers:view' as Permission })),
+    ...customers.map((item) => ({ title: item.name, detail: `${item.clientNumber || 'Client profile'} · ${item.phone}${item.email ? ` · ${item.email}` : ''}`, type: 'Customer', path: `/customers/${item.clientNumber || item.id}/history`, permission: 'customers:view' as Permission })),
     ...invoices.map((item) => ({ title: item.id, detail: `${item.customer} · ${item.invoiceType} · ${item.paymentStatus}`, keywords:invoiceSequence(item.id), invoiceSequence:invoiceSequence(item.id), type: 'Invoice', path: `/sales/invoices?invoice=${item.id}`, permission: 'sales:view' as Permission })),
     ...quotations.map((item) => ({ title:item.id,detail:`${item.customerName} · ${item.route} · ${item.status}`,type:'Quotation',path:`/sales/quotations?quote=${item.id}`,permission:'sales:view' as Permission })),
     ...transactions.map((item) => ({ title:item.id,detail:`${item.direction} · ${item.counterparty} · ${item.reference}`,type:'Transaction',path:'/finance/transactions',permission:'finance:view' as Permission })),
@@ -313,11 +342,10 @@ function SearchPalette({ open, onClose }: { open: boolean; onClose: () => void }
     ...servicePriceItems.map((item) => ({ title:item.name,detail:`${item.code} · ${item.branch} · ${item.category}`,type:'Shipping price',path:'/sales/pricing',permission:'sales:view' as Permission })),
     ...staffMembers.map((item) => ({ title: item.name, detail: `${safeRecordRef(item.id,'Staff')} · ${item.role} · ${item.accountStatus}`, type: 'Staff', path: `/workforce/directory?staff=${item.id}`, permission: 'workforce:view' as Permission })),
     ...purchaseOrders.map((item) => ({ title:item.id,detail:`${item.supplierName} · ${item.branch} · ${item.status}`,type:'Purchase order',path:`/purchases/orders/${item.id}`,permission:'purchases:view' as Permission })),
-    ...suppliers.map((item) => ({ title:item.name,detail:`${item.contactName} · ${item.category} · ${item.status}`,type:'Supplier',path:'/purchases/suppliers',permission:'purchases:view' as Permission })),
-    ...inventoryItems.map((item) => ({ title:item.name,detail:`${item.sku} · ${item.branch} · ${item.location}`,type:'Inventory',path:`/inventory/stock/${item.id}`,permission:'inventory:view' as Permission })),
+    ...suppliers.map((item) => ({ title:item.name,detail:`${item.contactName} · ${item.category} · ${item.status}`,type:'Supplier',path:'/contacts/suppliers',permission:'contacts:view' as Permission })),
     ...appointments.map((item) => ({ title:item.title,detail:`${item.date} ${item.startTime} · ${item.owner} · ${item.status}`,type:'Appointment',path:`/schedule/calendar/${item.id}`,permission:'schedule:view' as Permission })),
-    ...partnerContacts.map((item) => ({ title:item.name,detail:`${item.organisation} · Director · ${item.branch}`,type:'Contact',path:`/contacts/directors/${item.id}`,permission:'governance:view' as Permission })),
-  ].filter((item) => !item.permission || hasPermission(item.permission)), [appointments, cargoAllocations, cargoIssues, customerShipments, customers, hasPermission, inventoryItems, invoices, manifestInvoiceItems, manifests, partnerContacts, purchaseOrders, quotations, receipts, servicePriceItems, shipments, staffMembers, suppliers, transactions])
+    ...partnerContacts.map((item) => ({ title:item.name,detail:`${item.organisation} · Director · ${item.branch}`,type:'Contact',path:`/contacts/directors/${item.publicReference || item.id}`,permission:'governance:view' as Permission })),
+  ].filter((item) => !item.permission || hasPermission(item.permission)), [appointments, cargoAllocations, cargoIssues, customerShipments, customers, hasPermission, invoices, manifestInvoiceItems, manifests, partnerContacts, purchaseOrders, quotations, receipts, servicePriceItems, shipments, staffMembers, suppliers, transactions])
   const normalizedQuery = query.trim().toLowerCase()
   const searchedInvoiceSequence = invoiceSequenceFromQuery(query)
   const recentTypes = ['Customer shipment','Invoice','Customer','Shipment','Manifest','Appointment','Purchase order','Shipping price','Staff','Contact']
@@ -369,14 +397,14 @@ function SearchPalette({ open, onClose }: { open: boolean; onClose: () => void }
                 openItem(results[activeIndex])
               }
             }}
-            placeholder="Invoice digits (for example 0181), name, container or tracking…"
+            placeholder="Invoice number, name, container or tracking…"
             aria-label="Search all records"
           />
           {query && <button type="button" className="search-clear" onClick={() => setQuery('')} aria-label="Clear search"><X size={14}/></button>}
           <kbd>ESC</kbd>
         </div>
         <div className="search-modal-body">
-          <div className="search-invoice-help"><ReceiptText size={15}/><span><strong>Fast shipment lookup</strong> Type the four digits inside an invoice number, such as <b>0181</b> from BGL0181INV.</span></div>
+          <div className="search-invoice-help"><ReceiptText size={15}/><span><strong>Fast shipment lookup</strong> Enter the complete random invoice number printed on the customer document.</span></div>
           <div className="search-group-label"><span>{query ? 'Search results' : 'Recent records'}</span><small>{results.length} {results.length === 1 ? 'record' : 'records'}</small></div>
           <div className="search-results">
             {results.map((item, index) => (
@@ -422,23 +450,42 @@ export function AppShell() {
   const [userMenuOpen, setUserMenuOpen] = useState(false)
   const [logoutOpen, setLogoutOpen] = useState(false)
   const userMenuRef = useRef<HTMLDivElement>(null)
-  const { branch, setBranch, canSwitchBranch, availableBranches, currency, setCurrency, period, setPeriod } = useApp()
+  const {
+    branch, setBranch, canSwitchBranch, availableBranches, currency, period, setPeriod,
+    successAcknowledgement, dismissSuccessAcknowledgement, notify,
+  } = useApp()
   const { user, logout, hasPermission } = useAuth()
-  const { unreadCount } = useOperations()
+  const { unreadCount, notifications } = useOperations()
+  const seenUrgentNotifications = useRef<Set<string> | null>(null)
   const location = useLocation()
   const navigate = useNavigate()
-  const branchOptions = canSwitchBranch
-    ? availableBranches.map((value) => [value, branchLabels[value]])
-    : [[branch, branchLabels[branch]]]
-  const currencyOptions = branch === 'all' ? ['GBP','NGN','USD','EUR','CNY'] : [branchCurrency[branch]]
+  const filteredDataRefreshes = useIsFetching({
+    predicate:(query) => ['operations-snapshot','business-snapshot','dashboard-overview']
+      .includes(String(query.queryKey[0])),
+  })
+  const activeBranch: OperatingBranchId = branch === 'all' ? defaultOperatingBranch : branch
+  const branchOptions: Array<[OperatingBranchId, string]> = canSwitchBranch
+    ? availableBranches.map((value) => [value, branchHubCodes[value]])
+    : [[activeBranch, branchHubCode(activeBranch)]]
 
   const onKey = useCallback((event: KeyboardEvent) => {
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); setSearchOpen(true) }
     if (event.key === 'Escape') { setSearchOpen(false); setSidebarOpen(false); setNotificationsOpen(false); setUserMenuOpen(false) }
   }, [])
   useEffect(() => { window.addEventListener('keydown', onKey); return () => window.removeEventListener('keydown', onKey) }, [onKey])
+  useEffect(() => {
+    if (seenUrgentNotifications.current === null) {
+      seenUrgentNotifications.current = new Set(notifications.map((item) => item.id))
+      return
+    }
+    const incoming = notifications.filter((item) =>
+      !item.read && item.urgent && !seenUrgentNotifications.current?.has(item.id))
+    incoming.forEach((item) => {
+      seenUrgentNotifications.current?.add(item.id)
+      notify({ title:item.title, detail:item.message, tone:'warning' })
+    })
+  }, [notifications, notify])
   useEffect(() => { setSidebarOpen(false); setUserMenuOpen(false); window.scrollTo(0, 0) }, [location.pathname])
-  useEffect(() => { if (branch !== 'all' && currency !== branchCurrency[branch]) setCurrency(branchCurrency[branch]) }, [branch, currency, setCurrency])
   useEffect(() => {
     const close = (event: MouseEvent) => { if (userMenuRef.current && !userMenuRef.current.contains(event.target as Node)) setUserMenuOpen(false) }
     document.addEventListener('mousedown', close)
@@ -462,17 +509,41 @@ export function AppShell() {
           <button className="search-trigger" aria-label="Search all records" onClick={() => setSearchOpen(true)}><Search size={16} /><span>Search all records…</span><kbd>⌘ K</kbd></button>
           <div className="topbar-spacer" />
           <div className="top-divider" />
-          <div className="select-wrap"><select className="top-select" aria-label="Branch" value={branch} disabled={!canSwitchBranch} onChange={(event) => setBranch(event.target.value as BranchId)}>{branchOptions.map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select>{canSwitchBranch && <ChevronDown size={13} />}</div>
-          <div className="select-wrap currency"><select className="top-select" aria-label="Currency" value={currency} disabled={branch !== 'all'} onChange={(event) => setCurrency(event.target.value as Currency)}>{currencyOptions.map((item) => <option key={item}>{item}</option>)}</select>{branch === 'all' && <ChevronDown size={13}/>}</div>
-          <div className="select-wrap period"><select className="top-select" aria-label="Date range" value={period} onChange={(event) => setPeriod(event.target.value)}>{['Today','Last 7 days','This month','Last 90 days','This year'].map((item) => <option key={item}>{item}</option>)}</select><ChevronDown size={13} /></div>
+          <div className="top-context-filters" aria-label="Workspace data filters" aria-busy={filteredDataRefreshes > 0}>
+            <div className="top-filter-control hub">
+              <span className="top-filter-icon"><MapPin size={14} aria-hidden="true" /></span>
+              <div className="top-filter-copy">
+                <span>Hub</span>
+                {canSwitchBranch
+                  ? <AppSelect className="top-filter-select" aria-label="Hub" title="Filter records by hub" value={activeBranch} onChange={(event) => setBranch(event.target.value as BranchId)}>{branchOptions.map(([value, label]) => <option value={value} key={value}>{label}</option>)}</AppSelect>
+                  : <strong>{branchHubCode(activeBranch)}</strong>}
+              </div>
+            </div>
+            <div className="top-filter-control currency" aria-label={`Currency ${currency}. Fixed by the selected hub.`} title="Currency is fixed by the selected hub">
+              <span className="top-filter-icon"><LockKeyhole size={13} aria-hidden="true" /></span>
+              <div className="top-filter-copy"><span>Currency</span><strong>{currency}</strong></div>
+            </div>
+            <div className="top-filter-control period">
+              <span className="top-filter-icon"><CalendarRange size={14} aria-hidden="true" /></span>
+              <div className="top-filter-copy">
+                <span>Period</span>
+                <AppSelect className="top-filter-select" aria-label="Date range" title="Filter dated records" value={period} onChange={(event) => setPeriod(event.target.value as ReportingPeriod)}>{reportingPeriods.map((item) => <option key={item}>{item}</option>)}</AppSelect>
+              </div>
+            </div>
+            <span className={cn('top-filter-status', filteredDataRefreshes > 0 && 'active')} role="status" aria-live="polite">
+              {filteredDataRefreshes > 0 ? <LoaderCircle size={12} aria-hidden="true" /> : <CircleCheck size={12} aria-hidden="true" />}
+              <span>{filteredDataRefreshes > 0 ? 'Refreshing':'Synced'}</span>
+            </span>
+          </div>
+          <ActiveUsersWatch />
           <button className="icon-button" onClick={() => setNotificationsOpen(true)} aria-label={`Open notifications, ${unreadCount} unread`}><Bell size={17} />{unreadCount > 0 && <span className="notification-dot">{unreadCount > 9 ? '9+' : unreadCount}</span>}</button>
           <div className="user-menu-wrap" ref={userMenuRef}>
-            <button className="user-trigger" onClick={() => setUserMenuOpen((value) => !value)} aria-expanded={userMenuOpen}><span className="user-avatar">{initials(user?.fullName ?? '')}</span><span className="user-copy"><strong>{user?.fullName}</strong><span>{user ? roleLabels[user.role] : ''}</span></span><ChevronDown size={13} color="#8b95a3" /></button>
+            <button className="user-trigger" data-tooltip="Open your profile and account menu." onClick={() => setUserMenuOpen((value) => !value)} aria-expanded={userMenuOpen}><Avatar initials={initials(user?.fullName ?? '')} size="md" tone="blue" label={`${user?.fullName??'User'} profile`}/><span className="user-copy"><strong>{user?.fullName}</strong><span>{user ? roleLabels[user.role] : ''}</span></span><ChevronDown size={13} color="#8b95a3" /></button>
             <AnimatePresence>{userMenuOpen && <motion.div className="user-menu" initial={{ opacity:0, y:-5, scale:.98 }} animate={{ opacity:1, y:0, scale:1 }} exit={{ opacity:0, y:-5 }}>
-              <div className="user-menu-head"><span className="user-avatar large">{initials(user?.fullName ?? '')}</span><div><strong>{user?.fullName}</strong><span>{user?.email}</span></div></div>
+              <div className="user-menu-head"><Avatar initials={initials(user?.fullName ?? '')} size="md" tone="blue"/><div><strong>{user?.fullName}</strong><span>{user?.email}</span></div></div>
               <NavLink to="/profile"><CircleUserRound size={16} />Profile</NavLink>
               <NavLink to="/profile/security"><ShieldCheck size={16} />Password & security</NavLink>
-              {hasPermission('data:manage') && <NavLink to="/admin"><UserCog size={16} />Admin tools</NavLink>}
+              {user?.role === 'MD' && <NavLink to="/admin"><UserCog size={16} />Admin tools</NavLink>}
               <button onClick={() => { setUserMenuOpen(false); setLogoutOpen(true) }}><LogOut size={16} />Sign out</button>
             </motion.div>}</AnimatePresence>
           </div>
@@ -485,6 +556,17 @@ export function AppShell() {
       <SearchPalette open={searchOpen} onClose={() => setSearchOpen(false)} />
       <NotificationsDrawer open={notificationsOpen} onClose={() => setNotificationsOpen(false)} />
       <ConfirmDialog open={logoutOpen} onClose={() => setLogoutOpen(false)} onConfirm={() => { void logout().then(() => navigate('/login', { replace:true })) }} title="Sign out now?" description="You will need to sign in again to see company records." confirmLabel="Sign out" impact="Any unsaved changes on this page will be lost." />
+      <SuccessDialog
+        key={successAcknowledgement?.id}
+        open={Boolean(successAcknowledgement)}
+        onClose={dismissSuccessAcknowledgement}
+        title={successAcknowledgement?.title ?? ''}
+        description={successAcknowledgement?.description ?? ''}
+        eyebrow={successAcknowledgement?.eyebrow}
+        reference={successAcknowledgement?.reference}
+        referenceLabel={successAcknowledgement?.referenceLabel}
+        summary={successAcknowledgement?.summary}
+      />
       <Toasts />
     </div>
   )

@@ -1,6 +1,8 @@
-import { lazy, Suspense, type ReactNode } from 'react'
+import { Fragment, lazy, Suspense, type ReactNode } from 'react'
 import { Navigate, Outlet, Route, Routes, useLocation } from 'react-router-dom'
 import { AppShell } from './components/AppShell'
+import { AppTooltip } from './components/AppTooltip'
+import { PageMetadata } from './components/PageMetadata'
 import { useAuth, type Permission } from './context/AuthContext'
 
 const OverviewPage = lazy(() => import('./pages/OverviewPage'))
@@ -21,6 +23,7 @@ const AccountingPage = lazy(() => import('./pages/AccountingPage'))
 const WorkforcePage = lazy(() => import('./pages/WorkforcePage'))
 const IntegrationsPage = lazy(() => import('./pages/IntegrationsPage'))
 const CommunicationsPage = lazy(() => import('./pages/CommunicationsPage'))
+const WebsitePromotionsPage = lazy(() => import('./pages/WebsitePromotionsPage'))
 const AuditPage = lazy(() => import('./pages/AuditPage'))
 const SettingsPage = lazy(() => import('./pages/SettingsPage'))
 const AccessDeniedPage = lazy(() => import('./pages/AccessDeniedPage'))
@@ -31,10 +34,10 @@ const AdminPage = lazy(() => import('./pages/AdminPage'))
 const DataManagementPage = lazy(() => import('./pages/DataManagementPage'))
 const ReportsPage = lazy(() => import('./pages/ReportsPage'))
 const PurchasesPage = lazy(() => import('./pages/PurchasesPage'))
-const InventoryPage = lazy(() => import('./pages/InventoryPage'))
 const ContactsPage = lazy(() => import('./pages/ContactsPage'))
 const SchedulePage = lazy(() => import('./pages/SchedulePage'))
 const PickupBookingsPage = lazy(() => import('./pages/PickupBookingsPage'))
+const NotFoundPage = lazy(() => import('./pages/NotFoundPage'))
 
 function PageSkeleton() {
   return <div aria-label="Loading page"><div className="skeleton" style={{ width:260, height:32, marginBottom:12 }}/><div className="skeleton" style={{ width:'min(520px,90%)', height:12, marginBottom:28 }}/><div className="metric-grid-primary">{[0,1,2,3].map((item) => <div key={item} className="skeleton" style={{ height:132, borderRadius:16 }}/>)}</div><div className="skeleton" style={{ width:'100%', height:350, marginTop:14, borderRadius:18 }}/></div>
@@ -61,7 +64,10 @@ function HomeRedirect() {
 }
 
 export default function App() {
-  return <Routes>
+  return <Fragment>
+    <AppTooltip/>
+    <PageMetadata/>
+    <Routes>
     <Route path="/login" element={<Load><LoginPage/></Load>}/>
     <Route path="/attendance/*" element={<Navigate to="/login" replace/>}/>
     <Route path="/" element={<HomeRedirect/>}/>
@@ -97,8 +103,6 @@ export default function App() {
         <Route path="contacts/*" element={<PermissionRoute permission="contacts:view"><ContactsPage/></PermissionRoute>}/>
         <Route path="purchases/orders/:purchaseId" element={<PermissionRoute permission="purchases:view"><PurchasesPage/></PermissionRoute>}/>
         <Route path="purchases/*" element={<PermissionRoute permission="purchases:view"><PurchasesPage/></PermissionRoute>}/>
-        <Route path="inventory/stock/:itemId" element={<PermissionRoute permission="inventory:view"><InventoryPage/></PermissionRoute>}/>
-        <Route path="inventory/*" element={<PermissionRoute permission="inventory:view"><InventoryPage/></PermissionRoute>}/>
         <Route path="schedule/pickups" element={<PermissionRoute permission="schedule:view"><PickupBookingsPage/></PermissionRoute>}/>
         <Route path="schedule/:section/:appointmentId" element={<PermissionRoute permission="schedule:view"><SchedulePage/></PermissionRoute>}/>
         <Route path="schedule/*" element={<PermissionRoute permission="schedule:view"><SchedulePage/></PermissionRoute>}/>
@@ -115,6 +119,7 @@ export default function App() {
         <Route path="workforce/*" element={<PermissionRoute permission="workforce:view"><WorkforcePage/></PermissionRoute>}/>
         <Route path="integrations/*" element={<PermissionRoute permission="integrations:view"><IntegrationsPage/></PermissionRoute>}/>
         <Route path="communications/*" element={<PermissionRoute permission="settings:manage"><CommunicationsPage/></PermissionRoute>}/>
+        <Route path="website-promotions" element={<PermissionRoute permission="settings:manage"><WebsitePromotionsPage/></PermissionRoute>}/>
         <Route path="audit/*" element={<PermissionRoute permission="audit:view"><AuditPage/></PermissionRoute>}/>
         <Route path="settings/*" element={<PermissionRoute permission="settings:view"><SettingsPage/></PermissionRoute>}/>
         <Route path="admin" element={<PermissionRoute permission="workforce:manage"><AdminPage/></PermissionRoute>}/>
@@ -123,8 +128,9 @@ export default function App() {
         <Route path="notifications" element={<Load><NotificationsPage/></Load>}/>
         <Route path="profile/*" element={<Load><ProfilePage/></Load>}/>
         <Route path="access-denied" element={<Load><AccessDeniedPage/></Load>}/>
-        <Route path="*" element={<Navigate to="/overview" replace/>}/>
+        <Route path="*" element={<Load><NotFoundPage/></Load>}/>
       </Route>
     </Route>
-  </Routes>
+    </Routes>
+  </Fragment>
 }

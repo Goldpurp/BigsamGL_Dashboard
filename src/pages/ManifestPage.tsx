@@ -1,8 +1,9 @@
-import { ArrowLeft, CalendarDays, CheckCircle2, CircleAlert, Edit3, Eye, FilePlus2, FileSpreadsheet, Link2, MapPin, PackageCheck, Plane, Plus, Printer, Scale, Search, Ship, ShieldCheck, Trash2, UserRound } from 'lucide-react'
+import { AppSelect } from '../components/AppSelect'
+import { ArrowLeft, CalendarDays, CheckCircle2, CircleAlert, Clock3, Edit3, Eye, FilePlus2, FileSpreadsheet, LockKeyhole, MapPin, PackageCheck, Plane, Plus, Printer, RotateCcw, Scale, Search, Ship, ShieldCheck, SlidersHorizontal, Trash2, UserRound } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { AddressAutocomplete } from '../components/AddressAutocomplete'
-import { Button, Card, ConfirmDialog, Drawer, EmptyState, ExportMenu, PageHeader, Pagination, RecordActionsMenu, SectionHeader, StatusPill } from '../components/ui'
+import { Button, Card, ConfirmDialog, Drawer, EmptyState, ExportMenu, PageHeader, Pagination, PdfDownloadButton, ReadOnlyValue, RecordActionsMenu, SectionHeader, StatusPill } from '../components/ui'
 import { useApp } from '../context/AppContext'
 import { useAuth } from '../context/AuthContext'
 import { useOperations } from '../context/OperationsContext'
@@ -10,6 +11,14 @@ import type { ServiceRouteOption } from '../data/service-routes'
 import { usePagination } from '../hooks/usePagination'
 import { apiClient, userFacingError } from '../lib/api-client'
 import { money } from '../lib/format'
+import {
+  manifestIsInRegisterView,
+  manifestOperationalLabel,
+  manifestRegisterViews,
+  type ManifestRegisterView,
+} from '../lib/manifest-lifecycle'
+import { randomDocumentNumber } from '../lib/public-reference'
+import { shipmentIsAtOriginWarehouse } from '../lib/shipment-stage'
 import {
   countryCodeFromText,
   countryNameFromCode,
@@ -57,17 +66,40 @@ function routeByManifest(routes: ServiceRouteOption[], manifest?: Manifest | nul
   )
 }
 
-function nextManifestNumber(manifests: Manifest[]) {
-  const next = manifests.reduce((largest, item) => {
-    const value = Number(item.manifestNumber.match(/^BGL(\d+)MNF$/)?.[1] ?? 0)
-    return Math.max(largest, value)
-  }, 0) + 1
-  return `BGL${String(next).padStart(8, '0')}MNF`
+function nextManifestNumber(_manifests: Manifest[]) {
+  return randomDocumentNumber('MNF')
 }
 
 function manifestDateLabel(value: string) {
   const date = new Date(`${value}T12:00:00`)
   return Number.isNaN(date.getTime()) ? value : new Intl.DateTimeFormat('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }).format(date)
+}
+
+function manifestDateTimeLabel(value: string) {
+  const date = new Date(value)
+  return Number.isNaN(date.getTime())
+    ? value
+    : new Intl.DateTimeFormat('en-GB', {
+        weekday: 'short', day: 'numeric', month: 'short', year: 'numeric',
+        hour: '2-digit', minute: '2-digit', hour12: false,
+      }).format(date)
+}
+
+function arrivalPerformanceLabel(manifest: Manifest) {
+  if (!manifest.actualArrivalAt)
+    return manifest.isArrivalOverdue ? 'ETA reached — arrival update needed' : 'Awaiting arrival'
+
+  const days = Math.abs(manifest.arrivalVarianceDays ?? 0)
+  if (manifest.arrivalPerformance === 'On time' || days === 0) return 'Arrived on time'
+  return `Arrived ${days} day${days === 1 ? '' : 's'} ${manifest.arrivalPerformance === 'Early' ? 'early' : 'late'}`
+}
+
+function arrivalPerformanceClass(manifest: Manifest) {
+  if (manifest.isArrivalOverdue && !manifest.actualArrivalAt) return 'is-overdue'
+  if (manifest.arrivalPerformance === 'Early') return 'is-early'
+  if (manifest.arrivalPerformance === 'Late') return 'is-late'
+  if (manifest.actualArrivalAt) return 'is-on-time'
+  return 'is-pending'
 }
 
 function currentDateTimeLabel() {
@@ -116,6 +148,21 @@ function manifestReference(manifest: Manifest) {
   return manifest.mode === 'Air'
     ? manifest.airwayBillNumber
     : manifest.containerNumber
+}
+
+function manifestJourneyLabel(status: Manifest['trackingStatus']) {
+  if (status === 'InTransit') return 'On the move'
+  if (status === 'Delayed') return 'Delayed'
+  if (status === 'Arrived') return 'Arrived'
+  if (status === 'Delivered') return 'Delivered'
+  return 'At warehouse'
+}
+
+function manifestJourneyTone(status: Manifest['trackingStatus']) {
+  if (status === 'Delayed') return 'red' as const
+  if (status === 'InTransit') return 'blue' as const
+  if (status === 'Arrived' || status === 'Delivered') return 'green' as const
+  return 'amber' as const
 }
 
 function manifestReportRows(manifest: Manifest) {
@@ -172,7 +219,7 @@ function ManifestPartyCell({ item }: { item: ManifestLineItem }) {
   )
 }
 
-function ManifestSheet({ manifest, onEditLine, onDeleteLine, onDownloadReport }: { manifest: Manifest; onEditLine: (line: ManifestLineItem) => void; onDeleteLine: (line: ManifestLineItem) => void; onDownloadReport: () => void }) {
+function ManifestSheet({ manifest, onEditLine, onDeleteLine, onDownloadReport, readOnly = false }: { manifest: Manifest; onEditLine: (line: ManifestLineItem) => void; onDeleteLine: (line: ManifestLineItem) => void; onDownloadReport: () => void; readOnly?: boolean }) {
   const totals = manifest.lineItems.reduce((sum, item) => ({
     pieces: sum.pieces + item.pieceCount,
     amount: sum.amount + (item.amount ?? 0),
@@ -182,8 +229,8 @@ function ManifestSheet({ manifest, onEditLine, onDeleteLine, onDownloadReport }:
   const amountLabel = currencies.length === 1 ? money(totals.amount, currencies[0]) : currencies.length > 1 ? 'Separate currencies' : 'Not added'
   const outstandingLabel = currencies.length === 1 ? money(totals.outstanding, currencies[0]) : currencies.length > 1 ? 'Separate currencies' : 'Not added'
   return <Card className="manifest-sheet simple-manifest-sheet manifest-print-area">
-    <div className="manifest-head"><div><span>BiGSAM Global Logistics</span><h2>Shipment manifest</h2><p>{manifest.manifestNumber}</p></div><div className="text-right"><StatusPill tone={manifest.mode === 'Air' ? 'blue' : 'green'}>{manifest.mode}</StatusPill><small>{manifestDateLabel(manifest.manifestDate)}</small></div></div>
-    <div className="manifest-meta"><div><span>Manifest date</span><strong>{manifestDateLabel(manifest.manifestDate)}</strong></div><div><span>{manifestReferenceLabel(manifest.mode)}</span><strong>{manifestReference(manifest) || 'Not added yet'}</strong></div><div><span>Expected arrival</span><strong>{manifest.clearedDate ? manifestDateLabel(manifest.clearedDate) : 'To be confirmed'}</strong></div><div><span>Items / boxes</span><strong>{totals.pieces.toLocaleString()}</strong></div></div>
+    <div className="manifest-head"><div><span>BiGSAM Global Logistics</span><h2>Shipment manifest</h2><p>{manifest.manifestNumber}</p></div><div className="text-right"><StatusPill tone={manifest.operationalStatus === 'Closed' ? 'slate' : 'amber'}>{manifestOperationalLabel(manifest.operationalStatus)}</StatusPill><StatusPill tone={manifestJourneyTone(manifest.trackingStatus)}>{manifestJourneyLabel(manifest.trackingStatus)}</StatusPill><StatusPill tone={manifest.mode === 'Air' ? 'blue' : 'green'}>{manifest.mode}</StatusPill><small>{manifestDateLabel(manifest.manifestDate)}</small></div></div>
+    <div className="manifest-meta"><div><span>Manifest date</span><strong>{manifestDateLabel(manifest.manifestDate)}</strong></div><div><span>{manifestReferenceLabel(manifest.mode)}</span><strong>{manifestReference(manifest) || 'Not added yet'}</strong></div><div><span>Expected arrival</span><strong>{manifest.clearedDate ? manifestDateLabel(manifest.clearedDate) : 'To be confirmed'}</strong></div><div><span>Actual arrival</span><strong>{manifest.actualArrivalAt ? manifestDateTimeLabel(manifest.actualArrivalAt) : 'Not arrived'}</strong><small className={`manifest-arrival-state ${arrivalPerformanceClass(manifest)}`}>{arrivalPerformanceLabel(manifest)}</small></div><div><span>Items / boxes</span><strong>{totals.pieces.toLocaleString()}</strong></div></div>
     <div className="manifest-delivery-legend">
       <span className="manifest-delivery-legend-pickup">Hub pickup</span>
       <span className="manifest-delivery-legend-local">Local hub delivery</span>
@@ -192,17 +239,18 @@ function ManifestSheet({ manifest, onEditLine, onDeleteLine, onDownloadReport }:
     <div className="table-scroll"><table className="data-table manifest-customer-table manifest-summary-table"><thead><tr><th>Shipment / customer</th><th>Delivery</th><th>Items / boxes</th><th>Amount</th><th>Outstanding</th><th className="no-print">Actions</th></tr></thead><tbody>{manifest.lineItems.map((item) => {
       const reference = item.invoiceNumber || item.shipmentNumber || item.trackingNumber
       const deliveryClass = manifestDeliveryCategory(item).toLowerCase()
-      return <tr className={`manifest-line-row manifest-delivery-${deliveryClass}`} key={item.id} tabIndex={0} onClick={() => onEditLine(item)} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') onEditLine(item) }}><td><ManifestPartyCell item={item} /></td><td><span className={`manifest-delivery-badge manifest-delivery-badge-${deliveryClass}`}>{manifestDeliveryLabel(item)}</span></td><td>{item.pieceCount.toLocaleString()}</td><td><strong>{item.amount != null && item.currency ? money(item.amount, item.currency) : '—'}</strong></td><td><strong className={(item.outstanding ?? 0) > 0 ? 'text-red-600' : 'text-emerald-700'}>{item.outstanding != null && item.currency ? money(item.outstanding, item.currency) : '—'}</strong></td><td className="no-print"><div className="manifest-line-actions"><button className="row-action" aria-label={`Edit ${reference}`} onClick={(event) => { event.stopPropagation(); onEditLine(item) }}><Edit3 size={14} /></button><button className="row-action danger" aria-label={`Remove ${reference}`} onClick={(event) => { event.stopPropagation(); onDeleteLine(item) }}><Trash2 size={14} /></button></div></td></tr>
+      return <tr className={`manifest-line-row manifest-delivery-${deliveryClass}`} key={item.id} tabIndex={readOnly ? undefined : 0} onClick={() => { if (!readOnly) onEditLine(item) }} onKeyDown={(event) => { if (!readOnly && (event.key === 'Enter' || event.key === ' ')) onEditLine(item) }}><td><ManifestPartyCell item={item} /></td><td><span className={`manifest-delivery-badge manifest-delivery-badge-${deliveryClass}`}>{manifestDeliveryLabel(item)}</span></td><td>{item.pieceCount.toLocaleString()}</td><td><strong>{item.amount != null && item.currency ? money(item.amount, item.currency) : '—'}</strong></td><td><strong className={(item.outstanding ?? 0) > 0 ? 'text-red-600' : 'text-emerald-700'}>{item.outstanding != null && item.currency ? money(item.outstanding, item.currency) : '—'}</strong></td><td className="no-print">{readOnly ? <StatusPill tone="slate">Locked</StatusPill> : <div className="manifest-line-actions"><button className="row-action" aria-label={`Edit ${reference}`} onClick={(event) => { event.stopPropagation(); onEditLine(item) }}><Edit3 size={14} /></button><button className="row-action danger" aria-label={`Remove ${reference}`} onClick={(event) => { event.stopPropagation(); onDeleteLine(item) }}><Trash2 size={14} /></button></div>}</td></tr>
     })}</tbody></table></div>
     {manifest.lineItems.length ? <div className="manifest-totals manifest-commercial-totals"><div><span>Total items / boxes</span><strong>{totals.pieces.toLocaleString()}</strong></div><div><span>Total amount</span><strong>{amountLabel}</strong></div><div><span>Total outstanding</span><strong>{outstandingLabel}</strong></div><div className="no-print"><Button onClick={onDownloadReport}><FileSpreadsheet size={14} />Full report</Button></div></div> : <EmptyState compact className="manifest-empty-packages no-print" icon={<PackageCheck size={20}/>} eyebrow="Manifest ready" title="No customer shipments attached" description="New shipments enter their selected route manifest automatically. Removed shipments can be added back here."/>}
     <div className="manifest-foot no-print"><Scale size={15} /><span>The manifest keeps the customer shipment list, {manifest.mode === 'Air' ? 'Air Waybill' : 'container'}, date, quantities, total amount and outstanding balance together. The controlled report keeps the full operational detail.</span></div>
   </Card>
 }
 
-function ManifestRouteDates({ items, onOpen, onEdit, onPrint, onReport }: {
+function ManifestRouteDates({ items, onOpen, onEdit, onReviseEta, onPrint, onReport }: {
   items: Manifest[]
   onOpen: (item: Manifest) => void
   onEdit: (item: Manifest) => void
+  onReviseEta: (item: Manifest) => void
   onPrint: (item: Manifest) => void | Promise<void>
   onReport: (item: Manifest) => void | Promise<void>
 }) {
@@ -212,8 +260,8 @@ function ManifestRouteDates({ items, onOpen, onEdit, onPrint, onReport }: {
   }, {})).sort(([a], [b]) => b.localeCompare(a))
 
   return <div className="manifest-route-dates">{dateGroups.map(([date, datedItems]) => <section className="manifest-date-group" key={date}>
-    <div className="manifest-date-heading"><div><CalendarDays size={16} /><div><strong>{manifestDateLabel(date)}</strong><span>{datedItems.length} shipment{datedItems.length === 1 ? '' : 's'} on this route</span></div></div></div>
-    <Card className="data-card"><div className="table-scroll"><table className="data-table manifest-register-table"><thead><tr><th>Shipment manifest</th><th>Air Waybill / Container</th><th>Expected arrival</th><th>Customers</th><th>Items / boxes</th><th>Amount</th><th>Outstanding</th><th>Actions</th></tr></thead><tbody>{datedItems.map((item) => {
+    <div className="manifest-date-heading"><div><CalendarDays size={16} /><div><strong>{manifestDateLabel(date)}</strong><span>{datedItems.length} manifest{datedItems.length === 1 ? '' : 's'} on this route</span></div></div></div>
+    <Card className="data-card"><div className="table-scroll"><table className="data-table manifest-register-table"><thead><tr><th>Shipment manifest</th><th>Status</th><th>Air Waybill / Container</th><th>Arrival schedule</th><th>Customers</th><th>Items / boxes</th><th>Amount</th><th>Outstanding</th><th>Actions</th></tr></thead><tbody>{datedItems.map((item) => {
       const itemsOrBoxes = item.totalItemsOrBoxes ?? item.lineItems.reduce((sum, entry) => sum + entry.pieceCount, 0)
       const totalAmount = item.totalAmount ?? item.lineItems.reduce((sum, entry) => sum + (entry.amount ?? 0), 0)
       const totalOutstanding = item.totalOutstanding ?? item.lineItems.reduce((sum, entry) => sum + (entry.outstanding ?? 0), 0)
@@ -221,13 +269,14 @@ function ManifestRouteDates({ items, onOpen, onEdit, onPrint, onReport }: {
       const amountLabel = currencies.length === 1 ? money(totalAmount, currencies[0]) : currencies.length > 1 ? 'Separate currencies' : '—'
       const outstandingLabel = currencies.length === 1 ? money(totalOutstanding, currencies[0]) : currencies.length > 1 ? 'Separate currencies' : '—'
       const customerList = item.lineItems.map((entry) => entry.clientName).join(', ')
-      return <tr key={item.id} onClick={() => onOpen(item)}><td><span className="table-id manifest-full-value">{item.manifestNumber}</span><small className="block text-slate-400">{item.mode} · {routeLaneLabel(item)}</small></td><td><strong className="manifest-full-value">{manifestReference(item) || 'Not supplied'}</strong><small className="block text-slate-400">{manifestReferenceLabel(item.mode)}</small></td><td><strong>{item.clearedDate ? manifestDateLabel(item.clearedDate) : 'To be confirmed'}</strong></td><td><strong className="manifest-full-value">{customerList || 'No customers attached'}</strong></td><td><strong>{itemsOrBoxes.toLocaleString()}</strong></td><td><strong>{amountLabel}</strong></td><td><strong className={totalOutstanding > 0 ? 'text-red-600' : 'text-emerald-700'}>{outstandingLabel}</strong></td><td><RecordActionsMenu label="Select action" actions={[
+      return <tr key={item.id} onClick={() => onOpen(item)}><td><span className="table-id manifest-full-value">{item.manifestNumber}</span><small className="block text-slate-400">{item.mode} · {routeLaneLabel(item)}</small></td><td><StatusPill tone={manifestJourneyTone(item.trackingStatus)}>{manifestJourneyLabel(item.trackingStatus)}</StatusPill><small className="block text-slate-400">{manifestOperationalLabel(item.operationalStatus)}</small></td><td><strong className="manifest-full-value">{manifestReference(item) || 'Not supplied'}</strong><small className="block text-slate-400">{manifestReferenceLabel(item.mode)}</small></td><td><div className="manifest-arrival-cell"><strong>{item.clearedDate ? manifestDateLabel(item.clearedDate) : 'To be confirmed'}</strong><small>Expected</small>{item.actualArrivalAt && <><strong>{manifestDateTimeLabel(item.actualArrivalAt)}</strong><small>Actual arrival</small></>}<span className={`manifest-arrival-state ${arrivalPerformanceClass(item)}`}>{arrivalPerformanceLabel(item)}</span></div></td><td><strong className="manifest-full-value">{customerList || 'No customers attached'}</strong></td><td><strong>{itemsOrBoxes.toLocaleString()}</strong></td><td><strong>{amountLabel}</strong></td><td><strong className={totalOutstanding > 0 ? 'text-red-600' : 'text-emerald-700'}>{outstandingLabel}</strong></td><td><RecordActionsMenu label="Select action" actions={[
         { label:'Open manifest', icon:Eye, onSelect:() => onOpen(item) },
-        { label:'Edit manifest', icon:Edit3, onSelect:() => onEdit(item) },
-        { label:'Download clean PDF', icon:Printer, onSelect:() => onPrint(item) },
-        { label:'Download full report', icon:FileSpreadsheet, onSelect:() => onReport(item) },
+        { label:'Edit manifest', icon:Edit3, disabled:item.operationalStatus === 'Closed', onSelect:() => onEdit(item) },
+        { label:'Update expected arrival', icon:Clock3, onSelect:() => onReviseEta(item) },
+        { label:'Download PDF', icon:Printer, onSelect:() => onPrint(item) },
+        { label:'Download Excel', icon:FileSpreadsheet, onSelect:() => onReport(item) },
       ]}/></td></tr>
-    })}</tbody></table></div><div className="table-footer"><span>{datedItems.length} shipment{datedItems.length === 1 ? '' : 's'} saved on this date</span><span>Air and Sea never share this table</span></div></Card>
+    })}</tbody></table></div><div className="table-footer"><span>{datedItems.length} manifest{datedItems.length === 1 ? '' : 's'} saved on this date</span><span>Air and Sea never share this table</span></div></Card>
   </section>)}</div>
 }
 
@@ -247,13 +296,16 @@ function AttachShipmentsDrawer({ open, manifest, onClose }: { open: boolean; man
   }, [open, manifest.id])
 
   const attachedShipmentNumbers = useMemo(() => new Set(manifests.flatMap((item) =>
-    item.lineItems.map((line) => line.shipmentNumber ?? line.trackingNumber))), [manifests])
+    item.lineItems.flatMap((line) =>
+      [line.shipmentNumber, line.trackingNumber, line.invoiceNumber]
+        .filter((value): value is string => Boolean(value))))), [manifests])
 
   const eligibleShipments = useMemo(() => customerShipments.filter((shipment) => {
     if (attachedShipmentNumbers.has(shipment.id)) return false
     if (!shipment.invoiceNumber) return false
+    if (!shipmentIsAtOriginWarehouse(shipment, manifests)) return false
     return shipmentMatchesManifest(shipment, manifest, serviceRoutes)
-  }), [attachedShipmentNumbers, customerShipments, manifest, serviceRoutes])
+  }), [attachedShipmentNumbers, customerShipments, manifest, manifests, serviceRoutes])
 
   const visibleShipments = useMemo(() => {
     const normalizedQuery = query.trim().toLowerCase()
@@ -327,7 +379,7 @@ function AttachShipmentsDrawer({ open, manifest, onClose }: { open: boolean; man
         chargeBasis,
         chargeLines,
         deliveryAddress:shipment.deliveryAddress || '',
-        deliveryCity:shipment.city || cityFrom(shipment.route, shipment.route),
+        deliveryCity:shipment.deliveryCity || shipment.city || cityFrom(shipment.route, shipment.route),
       }
     })
     try {
@@ -486,9 +538,12 @@ function ManifestEditor({ open, manifest, initialLineId, onClose }: { open: bool
   const effectiveCostWeight = Math.max(actual, costWeight || actual)
   const weightError = actual > 0 && effectiveCostWeight > 0 && effectiveCostWeight < actual
   const attachedShipmentNumbers = new Set(manifests.flatMap((item) =>
-    item.lineItems.map((line) => line.shipmentNumber ?? line.trackingNumber)))
+    item.lineItems.flatMap((line) =>
+      [line.shipmentNumber, line.trackingNumber, line.invoiceNumber]
+        .filter((value): value is string => Boolean(value)))))
   const eligibleCustomerShipments = manifest ? customerShipments.filter((item) => {
     if (attachedShipmentNumbers.has(item.id)) return false
+    if (!shipmentIsAtOriginWarehouse(item, manifests)) return false
     return shipmentMatchesManifest(item, manifest, serviceRoutes)
   }) : []
   const selectedBookedShipment = customerShipments.find((item) => item.id === sourceShipmentId)
@@ -567,7 +622,30 @@ function ManifestEditor({ open, manifest, initialLineId, onClose }: { open: bool
       const selectedRoute = serviceRoutes.find((item) => item.id === selectedRouteId)
       if (!selectedRoute) return
       const recordNumber = nextManifestNumber(manifests)
-      const nextManifest: Manifest = { id: `MNF-${Date.now()}`, serviceRouteId: selectedRoute.id, batchId: selectedRoute.id, batchCode: recordNumber, manifestNumber: recordNumber, shipmentName: recordNumber, shipmentBookingId: '', manifestDate, clearedDate:clearedDate || undefined, mode: selectedRoute.mode, containerNumber:selectedRoute.mode === 'Sea' ? shippingCompany.trim() || undefined : undefined, airwayBillNumber:selectedRoute.mode === 'Air' ? shippingCompany.trim() : '', vesselName:'', voyageNumber:'', portOfLoading: originPlace(selectedRoute.origin), portOfDischarge: routeDestinationDisplay(selectedRoute, destination), scheduledReleaseDate:'', createdAt: now, createdBy: actor, lineItems: [] }
+      const nextManifest: Manifest = {
+        id:`MNF-${Date.now()}`,
+        operationalStatus:'Pending',
+        trackingStatus:'NotConnected',
+        serviceRouteId:selectedRoute.id,
+        batchId:selectedRoute.id,
+        batchCode:recordNumber,
+        manifestNumber:recordNumber,
+        shipmentName:recordNumber,
+        shipmentBookingId:'',
+        manifestDate,
+        clearedDate:clearedDate || undefined,
+        mode:selectedRoute.mode,
+        containerNumber:selectedRoute.mode === 'Sea' ? shippingCompany.trim() || undefined : undefined,
+        airwayBillNumber:selectedRoute.mode === 'Air' ? shippingCompany.trim() : '',
+        vesselName:'',
+        voyageNumber:'',
+        portOfLoading:originPlace(selectedRoute.origin),
+        portOfDischarge:routeDestinationDisplay(selectedRoute, destination),
+        scheduledReleaseDate:'',
+        createdAt:now,
+        createdBy:actor,
+        lineItems:[],
+      }
       await saveManifest(nextManifest)
       notify({ title: 'Shipment manifest created', detail: `${nextManifest.manifestNumber} · ${manifestDateLabel(nextManifest.manifestDate)}. Every matching city in this country corridor can now use it.` })
       onClose(); return
@@ -644,8 +722,8 @@ function ManifestEditor({ open, manifest, initialLineId, onClose }: { open: bool
       {(editorMode === 'new' || editorMode === 'shipment') && <>
         <SectionHeader title="Published service and direction" description={editorMode === 'new' ? 'Choose this first; it sets the method and manifest corridor' : 'This route is protected after the manifest is created'} />
         <div className="form-grid mt-3">
-          {editorMode === 'new' ? <div className="form-grid-full"><label className="field-label" htmlFor="manifest-service-route">Published service / direction <span className="field-required">*</span></label><select id="manifest-service-route" className="field-select" value={selectedRouteId} onChange={(event) => selectRoute(event.target.value)} required><option value="">Choose a published service</option>{manifestRouteOptions.map((route) => <option key={route.id} value={route.id}>{publishedManifestDirection(route)} · {route.mode}</option>)}</select>{manifestRouteOptions.length === 0 && <div className="issue-caution mt-2"><CircleAlert size={15} /><p>No active country route is available for this hub. Add one in the managed service route setup before creating a manifest.</p></div>}</div> : <div className="form-grid-full manifest-route-display"><div><span>Published service / direction</span><strong>{selectedRoute ? publishedManifestDirection(selectedRoute, destination) : manifest ? routeLaneLabel(manifest) : ''}</strong></div></div>}
-          {(selectedRouteId || editorMode === 'shipment') && <div className="form-grid-full manifest-derived-route" aria-label="Manifest route details"><div><span>Shipping method</span><strong>{mode}</strong></div><div><span>Origin country / hub</span><strong>{selectedRoute ? routeOriginHubName(selectedRoute) : origin.split(',')[0]}</strong></div><div><span>BiGSAM corridor destination</span>{destinationCountryOptions.length > 1 && editorMode === 'new' && selectedRoute ? <select id="manifest-destination-country" className="field-select" aria-label="BiGSAM corridor destination" value={countryCodeFromText(destination)} onChange={(event) => setDestination(countryNameFromCode(event.target.value))}>{destinationCountryOptions.map((code) => <option key={code} value={code}>{routeCorridorCountryDisplay(selectedRoute, code)}</option>)}</select> : <strong>{selectedRoute ? routeCorridorCountryDisplay(selectedRoute, destination) : countryWithCode(destination)}</strong>}</div></div>}
+          {editorMode === 'new' ? <div className="form-grid-full"><label className="field-label" htmlFor="manifest-service-route">Published service / direction <span className="field-required">*</span></label><AppSelect id="manifest-service-route" className="field-select" value={selectedRouteId} onChange={(event) => selectRoute(event.target.value)} required><option value="">Choose a published service</option>{manifestRouteOptions.map((route) => <option key={route.id} value={route.id}>{publishedManifestDirection(route)} · {route.mode}</option>)}</AppSelect>{manifestRouteOptions.length === 0 && <div className="issue-caution mt-2"><CircleAlert size={15} /><p>No active country route is available for this hub. Add one in the managed service route setup before creating a manifest.</p></div>}</div> : <div className="form-grid-full manifest-route-display"><div><span>Published service / direction</span><strong>{selectedRoute ? publishedManifestDirection(selectedRoute, destination) : manifest ? routeLaneLabel(manifest) : ''}</strong></div></div>}
+          {(selectedRouteId || editorMode === 'shipment') && <div className="form-grid-full manifest-derived-route" aria-label="Manifest route details"><div><span>Shipping method</span><strong>{mode}</strong></div><div><span>Origin country / hub</span><strong>{selectedRoute ? routeOriginHubName(selectedRoute) : origin.split(',')[0]}</strong></div><div><span>BiGSAM corridor destination</span>{destinationCountryOptions.length > 1 && editorMode === 'new' && selectedRoute ? <AppSelect id="manifest-destination-country" className="field-select" aria-label="BiGSAM corridor destination" value={countryCodeFromText(destination)} onChange={(event) => setDestination(countryNameFromCode(event.target.value))}>{destinationCountryOptions.map((code) => <option key={code} value={code}>{routeCorridorCountryDisplay(selectedRoute, code)}</option>)}</AppSelect> : <strong>{selectedRoute ? routeCorridorCountryDisplay(selectedRoute, destination) : countryWithCode(destination)}</strong>}</div></div>}
           {selectedRouteId && <div className="form-grid-full manifest-route-note">{selectedRoute?.manifestDestinationUsesFinalCountry ? 'This service requires a separate destination-country choice for its manifest.' : 'Final delivery may continue beyond this BiGSAM hub corridor with an onward carrier.'}</div>}
         </div>
         <SectionHeader title="Manifest details" description="The manifest number is generated automatically" />
@@ -658,31 +736,96 @@ function ManifestEditor({ open, manifest, initialLineId, onClose }: { open: bool
       </>}
       {(editorMode === 'add-package' || editorMode === 'edit-package') && <>
         <SectionHeader title="Booked customer shipment" description={editorMode === 'add-package' ? 'Choose a shipment created from the Shipments page' : 'The protected shipment identity cannot be replaced'} /><div className="form-grid mt-3">
-          {editorMode === 'add-package' ? <div className="form-grid-full"><label className="field-label" htmlFor="manifest-booked-shipment">Invoice / shipment number <span className="field-required">*</span></label><select id="manifest-booked-shipment" className="field-select" value={sourceShipmentId} onChange={(event) => selectBookedShipment(event.target.value)} required><option value="">Choose an unassigned {manifest?.mode.toLowerCase()} shipment for {manifest ? routeLaneLabel(manifest) : 'this route'}</option>{eligibleCustomerShipments.map((item) => <option key={item.id} value={item.id}>{item.invoiceNumber ?? item.id} · {item.customer} · {item.route}</option>)}</select>{eligibleCustomerShipments.length === 0 && <div className="issue-caution mt-2"><CircleAlert size={15} /><p><strong>No unassigned shipment matches this manifest.</strong> New shipments are assigned during creation. Only a removed or corrected shipment will appear here.</p></div>}</div> : <div className="manifest-client-lock form-grid-full"><div className="exception-icon tone-blue"><UserRound size={17} /></div><div><span>Protected invoice, shipment and customer</span><strong>{clientName}</strong><small>{invoiceNumber}</small></div></div>}
-          <div><label className="field-label" htmlFor="manifest-sender">Sender name</label><input id="manifest-sender" className="field-input" value={senderName} onChange={(event) => setSenderName(event.target.value)} /></div><div><label className="field-label" htmlFor="manifest-phone">Customer phone number</label><input id="manifest-phone" className="field-input" value={clientPhone || 'Not supplied'} readOnly /></div>
-          <div className="form-grid-full"><label className="field-label" htmlFor="manifest-email">Customer email</label><input id="manifest-email" className="field-input" value={clientEmail || 'Not supplied'} readOnly /></div>
+          {editorMode === 'add-package' ? <div className="form-grid-full"><label className="field-label" htmlFor="manifest-booked-shipment">Invoice / shipment number <span className="field-required">*</span></label><AppSelect id="manifest-booked-shipment" className="field-select" value={sourceShipmentId} onChange={(event) => selectBookedShipment(event.target.value)} required><option value="">Choose an unassigned {manifest?.mode.toLowerCase()} shipment for {manifest ? routeLaneLabel(manifest) : 'this route'}</option>{eligibleCustomerShipments.map((item) => <option key={item.id} value={item.id}>{item.invoiceNumber ?? item.id} · {item.customer} · {item.route}</option>)}</AppSelect>{eligibleCustomerShipments.length === 0 && <div className="issue-caution mt-2"><CircleAlert size={15} /><p><strong>No unassigned shipment matches this manifest.</strong> New shipments are assigned during creation. Only a removed or corrected shipment will appear here.</p></div>}</div> : <div className="manifest-client-lock form-grid-full"><div className="exception-icon tone-blue"><UserRound size={17} /></div><div><span>Protected invoice, shipment and customer</span><strong>{clientName}</strong><small>{invoiceNumber}</small></div></div>}
+          <div><label className="field-label" htmlFor="manifest-sender">Sender name</label><input id="manifest-sender" className="field-input" value={senderName} onChange={(event) => setSenderName(event.target.value)} /></div><div><span className="field-label">Customer phone number</span><ReadOnlyValue value={clientPhone}/></div>
+          <div className="form-grid-full"><span className="field-label">Customer email</span><ReadOnlyValue value={clientEmail}/></div>
         </div>
         <SectionHeader title="Receiver" description="Only the receiver name is needed" /><div className="form-grid mt-3">
           <div className="form-grid-full"><label className="field-label" htmlFor="manifest-receiver-name">Receiver&apos;s name <span className="field-required">*</span></label><input id="manifest-receiver-name" className="field-input" value={receiverName} onChange={(event) => setReceiverName(event.target.value)} placeholder="Person collecting or receiving" required /></div>
         </div>
         <SectionHeader title="Linked invoice and shipment" description="The protected BGL…INV number identifies both records" /><div className="form-grid mt-3 protected-invoice-grid">
-          <div><label className="field-label" htmlFor="manifest-protected-invoice">Invoice number</label><input id="manifest-protected-invoice" className="field-input" readOnly value={invoiceNumber} /></div><div><label className="field-label">Issued date and time</label><input className="field-input" readOnly value={invoiceIssuedAt} /></div>
-          <div><label className="field-label">Payment status</label><input className="field-input" readOnly value={protectedInvoiceRecord?.paymentStatus || 'Not selected'} /></div><div><label className="field-label">Referral</label><input className="field-input" readOnly value={customers.find((item) => item.id === referralId)?.company || 'No referral'} /></div>
-          <div><label className="field-label">Payment method</label><input className="field-input" readOnly value={paymentType} /></div><div><label className="field-label">Payment reference</label><input className="field-input" readOnly value={paymentReference} /></div>
+          <div><span className="field-label">Invoice number</span><ReadOnlyValue value={invoiceNumber}/></div><div><span className="field-label">Issued date and time</span><ReadOnlyValue value={invoiceIssuedAt}/></div>
+          <div><span className="field-label">Payment status</span><ReadOnlyValue value={protectedInvoiceRecord?.paymentStatus} empty="Not selected"/></div><div><span className="field-label">Referral</span><ReadOnlyValue value={customers.find((item) => item.id === referralId)?.company} empty="No referral"/></div>
+          <div><span className="field-label">Payment method</span><ReadOnlyValue value={paymentType}/></div><div><span className="field-label">Payment reference</span><ReadOnlyValue value={paymentReference}/></div>
         </div>
         <SectionHeader title="Booked package details" description="Invoice identity and money stay locked; package operations can be corrected" /><div className="form-grid mt-3">
-          <div><label className="field-label">Charge method</label><input className="field-input" readOnly value={chargeBasis} /></div>
+          <div><span className="field-label">Charge method</span><ReadOnlyValue value={chargeBasis}/></div>
           <div><label className="field-label" htmlFor="manifest-quantity">Package quantity <span className="field-required">*</span></label><input id="manifest-quantity" className="field-input" type="number" min="1" step="1" value={quantity} onChange={(event) => setQuantity(event.target.value)} required /></div>
           <div className="form-grid-full"><label className="field-label" htmlFor="manifest-description">Package description / contents</label><textarea id="manifest-description" className="field-textarea" value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Describe the package and supplied contents" /></div>
           <div><label className="field-label" htmlFor="manifest-actual">Actual weight (kg) {requiresKilograms && <span className="field-required">*</span>}</label><input id="manifest-actual" className="field-input" type="number" min={requiresKilograms ? 0.01 : 0} step="0.01" value={actualKg} onChange={(event) => setActualKg(event.target.value)} required={requiresKilograms} /></div><div><label className="field-label" htmlFor="manifest-cost-weight">Charged / cost weight (kg) {requiresKilograms && <span className="field-required">*</span>}</label><input id="manifest-cost-weight" className="field-input" type="number" min={requiresKilograms ? actual || 0.01 : actual || 0} step="0.01" value={costWeightKg} onChange={(event) => setCostWeightKg(event.target.value)} required={requiresKilograms} />{weightError && <small className="field-error">Charged weight cannot be less than actual weight.</small>}</div>
-          <div><label className="field-label">Invoice amount</label><div className="manifest-money-field"><input aria-label="Manifest currency" className="field-input" value={currency} readOnly /><input className="field-input" value={amount} readOnly /></div></div>
-          <div><label className="field-label" htmlFor="manifest-handover">Package handover <span className="field-required">*</span></label><select id="manifest-handover" className="field-select" value={handoverMethod} onChange={(event) => setHandoverMethod(event.target.value as ManifestLineItem['handoverMethod'])} required><option>Pickup</option><option>Delivery</option></select></div><div><label className="field-label" htmlFor="manifest-city">{handoverMethod === 'Pickup' ? 'Pickup city' : 'Delivery city'} <span className="field-required">*</span></label><input id="manifest-city" className="field-input" value={deliveryCity} onChange={(event) => setDeliveryCity(event.target.value)} required /></div>
+          <div><span className="field-label">Invoice amount</span><div className="manifest-money-field"><ReadOnlyValue value={currency} className="compact"/><ReadOnlyValue value={amount} className="money"/></div></div>
+          <div><label className="field-label" htmlFor="manifest-handover">Package handover <span className="field-required">*</span></label><AppSelect id="manifest-handover" className="field-select" value={handoverMethod} onChange={(event) => setHandoverMethod(event.target.value as ManifestLineItem['handoverMethod'])} required><option>Pickup</option><option>Delivery</option></AppSelect></div><div><label className="field-label" htmlFor="manifest-city">{handoverMethod === 'Pickup' ? 'Pickup city' : 'Delivery city'} <span className="field-required">*</span></label><input id="manifest-city" className="field-input" value={deliveryCity} onChange={(event) => setDeliveryCity(event.target.value)} required /></div>
           <AddressAutocomplete id="manifest-address" className="form-grid-full" label={handoverMethod === 'Pickup' ? 'Hub pickup location' : 'Delivery address'} value={deliveryAddress} onChange={(value) => { setDeliveryAddress(value); if (!deliveryCity) setDeliveryCity(cityFrom(value)) }} onCityChange={setDeliveryCity} countryCodes={[countryCodeFromText(manifest?.portOfDischarge ?? '')]} required={handoverMethod === 'Delivery'}/>
         </div>
       </>}
       <div className="issue-caution mt-4"><ShieldCheck size={16} /><p><strong>Check before saving:</strong> {editorMode === 'shipment' ? `the manifest date, expected arrival and ${manifestReferenceLabel(mode)} will change. Customer invoices stay attached.` : editorMode === 'new' ? 'this creates one dated manifest for the selected hub corridor and Air/Sea method. Its expected arrival uses the published route timeline.' : editorMode === 'add-package' ? 'this restores or reassigns the selected invoiced shipment without changing its invoice, receipt or payment.' : 'receiver name and permitted shipment details can change; invoice identity, amount and payment stay protected.'}</p></div>
     </div>
   </Drawer><ConfirmDialog open={confirmOpen} onClose={() => setConfirmOpen(false)} onConfirm={() => { setConfirmOpen(false); void saveWithFeedback() }} title="Update this manifest?" description={`${manifest?.manifestNumber ?? 'This manifest'} will keep its generated number.`} impact={`The manifest date, expected arrival and ${manifestReferenceLabel(mode)} can change. Air or Sea, the country route and ${manifest?.lineItems.length ?? 0} attached customer shipments stay unchanged.`} phrase="UPDATE" confirmLabel="Update manifest" /></>
+}
+
+function EtaRevisionDrawer({ manifest, onClose }: { manifest: Manifest | null; onClose: () => void }) {
+  const { updateManifestExpectedArrival } = useOperations()
+  const { notify } = useApp()
+  const [expectedDate, setExpectedDate] = useState('')
+  const [reason, setReason] = useState('')
+  const [confirmOpen, setConfirmOpen] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    if (!manifest) return
+    setExpectedDate(manifest.clearedDate ?? '')
+    setReason('')
+    setError('')
+    setConfirmOpen(false)
+    setSaving(false)
+  }, [manifest])
+
+  const valid = Boolean(manifest && expectedDate && expectedDate >= manifest.manifestDate && reason.trim().length >= 8)
+
+  const save = async () => {
+    if (!manifest || !valid || saving) return
+    setSaving(true)
+    setError('')
+    try {
+      await updateManifestExpectedArrival(manifest.id, manifest.rowVersion ?? 1, expectedDate, reason.trim())
+      notify({
+        title: 'Expected arrival updated',
+        detail: `${manifest.manifestNumber} now has an ETA of ${manifestDateLabel(expectedDate)}.`,
+        tone: 'success',
+      })
+      setConfirmOpen(false)
+      onClose()
+    } catch (requestError) {
+      const message = userFacingError(requestError)
+      setError(message)
+      notify({ title: 'Expected arrival was not updated', detail: message, tone: 'danger' })
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return <>
+    <Drawer
+      open={Boolean(manifest)}
+      onClose={onClose}
+      title="Update expected arrival"
+      description={manifest ? `${manifest.manifestNumber} · ${routeLaneLabel(manifest)}` : undefined}
+      footer={<><Button onClick={onClose} disabled={saving}>Cancel</Button><Button variant="primary" disabled={!valid || saving} onClick={() => setConfirmOpen(true)}><Clock3 size={15}/>{saving ? 'Saving…' : 'Review ETA update'}</Button></>}
+    >
+      {manifest && <div className="form-section eta-revision-form">
+        <div className="eta-revision-summary">
+          <div><span>Current expected arrival</span><strong>{manifest.clearedDate ? manifestDateLabel(manifest.clearedDate) : 'Not confirmed'}</strong></div>
+          <div><span>Actual arrival</span><strong>{manifest.actualArrivalAt ? manifestDateTimeLabel(manifest.actualArrivalAt) : 'Not arrived'}</strong><small className={`manifest-arrival-state ${arrivalPerformanceClass(manifest)}`}>{arrivalPerformanceLabel(manifest)}</small></div>
+        </div>
+        <div className="mt-4"><label className="field-label" htmlFor="manifest-revised-eta">Revised expected arrival <span className="field-required">*</span></label><input id="manifest-revised-eta" className="field-input" type="date" min={manifest.manifestDate} value={expectedDate} onChange={(event) => setExpectedDate(event.target.value)} required/><small className="field-help">This estimate can be changed whenever the carrier provides a new date, including after arrival for a corrected audit record.</small></div>
+        <div className="mt-4"><label className="field-label" htmlFor="manifest-eta-reason">Reason for the change <span className="field-required">*</span></label><textarea id="manifest-eta-reason" className="field-textarea" value={reason} onChange={(event) => setReason(event.target.value)} placeholder="For example: carrier supplied a revised flight schedule"/><small className="field-help">Use at least 8 characters. The reason is kept in the activity log.</small></div>
+        {error && <div className="issue-caution danger mt-4" role="alert"><CircleAlert size={16}/><p>{error}</p></div>}
+        <div className="issue-caution mt-4"><ShieldCheck size={16}/><p><strong>Safe schedule correction.</strong> This updates the ETA only. It does not reopen a shipped manifest, change its route, or add movement after arrival.</p></div>
+      </div>}
+    </Drawer>
+    <ConfirmDialog open={confirmOpen} onClose={() => setConfirmOpen(false)} onConfirm={() => void save()} pending={saving} title="Confirm the revised ETA" description={`${manifest?.manifestNumber ?? 'This manifest'} will show ${expectedDate ? manifestDateLabel(expectedDate) : 'the selected date'} as its expected arrival.`} impact="The old date remains visible through the audit history. Tracking state and actual arrival are not changed." phrase="UPDATE ETA" confirmLabel="Update expected arrival"/>
+  </>
 }
 
 export default function ManifestPage() {
@@ -696,13 +839,15 @@ export default function ManifestPage() {
   const [editorManifest, setEditorManifest] = useState<Manifest | null>(null)
   const [editorLineId, setEditorLineId] = useState<string | null | undefined>(undefined)
   const [deleteTarget, setDeleteTarget] = useState<ManifestLineItem | null>(null)
+  const [registerView, setRegisterView] = useState<ManifestRegisterView>('Preparing manifests')
   const [modeFilter, setModeFilter] = useState<ModeFilter>('All')
   const [directionFilter, setDirectionFilter] = useState('All routes')
   const [query, setQuery] = useState('')
   const [dateFrom, setDateFrom] = useState('')
   const [dateTo, setDateTo] = useState('')
   const [documentBusy, setDocumentBusy] = useState<'print' | 'report' | null>(null)
-  const manifest = manifests.find((item) => item.id === manifestId)
+  const [etaManifest, setEtaManifest] = useState<Manifest | null>(null)
+  const manifest = manifests.find((item) => item.id === manifestId || item.manifestNumber === manifestId)
 
   useEffect(() => { if (location.pathname.endsWith('/new')) { setEditorManifest(null); setEditorLineId(undefined); setEditorOpen(true) } }, [location.pathname])
   const closeEditor = () => { setEditorOpen(false); setEditorManifest(null); setEditorLineId(undefined); if (location.pathname.endsWith('/new')) navigate('/operations/manifests', { replace: true }) }
@@ -711,7 +856,7 @@ export default function ManifestPage() {
     const reference = line.invoiceNumber || line.shipmentNumber || line.trackingNumber
     const params = new URLSearchParams({
       edit:reference,
-      return:`/operations/manifests/${item.id}`,
+      return:`/operations/manifests/${item.manifestNumber}`,
     })
     navigate(`/shipments?${params.toString()}`)
   }
@@ -723,7 +868,7 @@ export default function ManifestPage() {
   const confirmDelete = async () => {
     if (!manifest || !deleteTarget) return
     const removed = await removeManifestLine(manifest.id, deleteTarget.id, user?.fullName ?? 'Operations staff')
-    notify({ title: removed ? 'Package removed' : 'Package was not removed', detail: removed ? `${deleteTarget.invoiceNumber} was removed from ${manifest.manifestNumber}.` : 'The package entry could not be found.' })
+    notify({ title: removed ? 'Package removed' : 'Package was not removed', detail: removed ? `${deleteTarget.invoiceNumber} was removed from ${manifest.manifestNumber}.` : 'The package entry could not be found.', tone:removed ? 'success':'warning' })
     setDeleteTarget(null)
   }
   const downloadDocument = async (item: Manifest, kind: 'print' | 'report') => {
@@ -735,7 +880,8 @@ export default function ManifestPage() {
       await apiClient.download(path, `${item.manifestNumber}-${kind}.${kind === 'print' ? 'pdf' : 'xlsx'}`)
       notify({
         title: kind === 'print' ? 'Clean manifest downloaded' : 'Full report downloaded',
-        detail: kind === 'print' ? 'Commercial, contents and cost fields were excluded by the backend.' : 'The controlled workbook includes the full authorised manifest details.'
+        detail: kind === 'print' ? 'Commercial, contents and cost fields were excluded by the backend.' : 'The controlled workbook includes the full authorised manifest details.',
+        presentation:'toast',
       })
     } catch (error) {
       notify({
@@ -748,8 +894,12 @@ export default function ManifestPage() {
     }
   }
 
-  const directions = useMemo(() => [...new Set(manifests.map(routeLaneLabel))].sort(), [manifests])
-  const filtered = useMemo(() => manifests.filter((item) => {
+  const registerManifests = useMemo(
+    () => manifests.filter((item) => manifestIsInRegisterView(item.operationalStatus, registerView)),
+    [manifests, registerView],
+  )
+  const directions = useMemo(() => [...new Set(registerManifests.map(routeLaneLabel))].sort(), [registerManifests])
+  const filtered = useMemo(() => registerManifests.filter((item) => {
     const matchesMode = modeFilter === 'All' || item.mode === modeFilter
     const matchesDirection = directionFilter === 'All routes' || routeLaneLabel(item) === directionFilter
     const matchesDate = (!dateFrom || item.manifestDate >= dateFrom) &&
@@ -757,25 +907,106 @@ export default function ManifestPage() {
     const haystack = `${item.manifestNumber} ${item.manifestDate} ${item.mode} ${routeLaneLabel(item)} ${directionLabel(item)} ${routeLabel(item)} ${item.containerName} ${manifestReference(item) ?? ''} ${item.lineItems.map((line) => `${line.invoiceNumber} ${line.clientName} ${line.clientEmail} ${line.senderName} ${line.clientPhone} ${line.receiverName} ${line.receiverPhone} ${line.receiverEmail} ${line.chargeBasis} ${line.handoverMethod} ${line.description} ${line.deliveryCity} ${line.deliveryAddress}`).join(' ')}`.toLowerCase()
     return matchesMode && matchesDirection && matchesDate &&
       haystack.includes(query.trim().toLowerCase())
-  }).sort((a, b) => b.manifestDate.localeCompare(a.manifestDate) || b.createdAt.localeCompare(a.createdAt)), [dateFrom, dateTo, manifests, modeFilter, directionFilter, query])
+  }).sort((a, b) => b.manifestDate.localeCompare(a.manifestDate) || b.createdAt.localeCompare(a.createdAt)), [dateFrom, dateTo, registerManifests, modeFilter, directionFilter, query])
   const pages = usePagination(filtered, 10,
-    `${modeFilter}-${directionFilter}-${dateFrom}-${dateTo}-${query}`)
+    `${registerView}-${modeFilter}-${directionFilter}-${dateFrom}-${dateTo}-${query}`)
 
   if (manifest) {
     const pickupCount = manifest.lineItems.filter((item) => item.handoverMethod === 'Pickup').length
     const deliveryCount = manifest.lineItems.filter((item) => item.handoverMethod === 'Delivery').length
-    return <><Link className="text-link mb-3" to="/operations/manifests"><ArrowLeft size={14} />Back to all manifests</Link><PageHeader eyebrow={`${manifest.mode} route manifest · ${routeLaneLabel(manifest)}`} title={manifest.manifestNumber} description={`${manifestDateLabel(manifest.manifestDate)} · ${manifest.lineItems.length} customer shipment${manifest.lineItems.length === 1 ? '' : 's'} attached`} actions={<><Button disabled={documentBusy !== null} onClick={() => downloadDocument(manifest, 'print')}><Printer size={15} />{documentBusy === 'print' ? 'Preparing…' : 'Print clean copy'}</Button><Button disabled={documentBusy !== null} onClick={() => downloadDocument(manifest, 'report')}><FileSpreadsheet size={15} />{documentBusy === 'report' ? 'Preparing…' : 'Full report'}</Button><Button onClick={() => addLine(manifest)}><Plus size={15} />Select shipments</Button><Button variant="primary" onClick={() => editManifest(manifest)}><Edit3 size={15} />Edit manifest</Button></>} /><div className="print-note no-print"><Printer size={15} /><span>The clean backend PDF contains the date, {manifestReferenceLabel(manifest.mode)}, shipment list and financial totals. The controlled workbook includes the authorised operational detail.</span></div><div className="workspace-grid"><ManifestSheet manifest={manifest} onEditLine={(line) => editLine(manifest, line)} onDeleteLine={requestDelete} onDownloadReport={() => downloadDocument(manifest, 'report')} /><aside className="no-print"><Card><SectionHeader title="Manifest identity" description="Route and date control which shipments can be attached" /><div className="detail-list"><div className="detail-row"><span>Manifest number</span><strong>{manifest.manifestNumber}</strong></div><div className="detail-row"><span>Method</span><strong>{manifest.mode}</strong></div><div className="detail-row"><span>Route</span><strong>{routeLabel(manifest)}</strong></div><div className="detail-row"><span>{manifestReferenceLabel(manifest.mode)}</span><strong>{manifestReference(manifest) || 'Not supplied'}</strong></div></div><Button className="w-full mt-3" onClick={() => editManifest(manifest)}><Edit3 size={14} />Edit manifest details</Button></Card><Card className="mt-3"><SectionHeader title="Customer shipments" description="Choose one or more matching shipments" /><div className="manifest-handover-cards"><div className="handover-card collection"><UserRound size={16} /><div><strong>{pickupCount} pickup{pickupCount === 1 ? '' : 's'}</strong><span>Customer collects from the hub</span></div></div><div className="handover-card delivery"><MapPin size={16} /><div><strong>{deliveryCount} deliver{deliveryCount === 1 ? 'y' : 'ies'}</strong><span>Package leaves the hub for delivery</span></div></div></div><Button className="w-full mt-3" onClick={() => addLine(manifest)}><Plus size={14} />Select shipments</Button></Card><Card className="mt-3"><SectionHeader title="Create another manifest" description="Air and Sea stay separated" /><Button className="w-full" onClick={newManifest}><FilePlus2 size={14} />Create route manifest</Button></Card></aside></div>{editorLineId === null && editorManifest ? <AttachShipmentsDrawer open={editorOpen} manifest={editorManifest} onClose={closeEditor}/> : <ManifestEditor open={editorOpen} manifest={editorManifest} initialLineId={editorLineId} onClose={closeEditor}/>}<ConfirmDialog open={Boolean(deleteTarget)} onClose={() => setDeleteTarget(null)} onConfirm={confirmDelete} title="Remove this customer package?" description={`${deleteTarget?.shipmentNumber || deleteTarget?.trackingNumber || ''} · ${deleteTarget?.clientName ?? ''} will be removed from ${manifest.manifestNumber}.`} impact="The shipment, protected invoice and receipts stay in their own records. Only this manifest entry is removed, and the change is recorded in the audit history." phrase="REMOVE" confirmLabel="Remove package" /></>
+    const isClosed = manifest.operationalStatus === 'Closed'
+    return <>
+      <Link className="text-link mb-3" to="/operations/manifests">
+        <ArrowLeft size={14} />Back to all manifests
+      </Link>
+      <PageHeader
+        eyebrow={`${manifest.mode} route manifest · ${routeLaneLabel(manifest)}`}
+        title={manifest.manifestNumber}
+        description={`${manifestDateLabel(manifest.manifestDate)} · ${manifest.lineItems.length} customer shipment${manifest.lineItems.length === 1 ? '' : 's'} attached · ${manifestOperationalLabel(manifest.operationalStatus)} · ${manifestJourneyLabel(manifest.trackingStatus)}`}
+        actions={<>
+          <PdfDownloadButton loading={documentBusy === 'print'} disabled={documentBusy !== null} onClick={() => downloadDocument(manifest, 'print')} />
+          <Button disabled={documentBusy !== null} onClick={() => downloadDocument(manifest, 'report')}><FileSpreadsheet size={15} />{documentBusy === 'report' ? 'Preparing Excel…' : 'Download Excel'}</Button>
+          <Button onClick={() => setEtaManifest(manifest)}><Clock3 size={15} />Update ETA</Button>
+          <Button disabled={isClosed} onClick={() => addLine(manifest)}><Plus size={15} />Select shipments</Button>
+          <Button disabled={isClosed} variant="primary" onClick={() => editManifest(manifest)}><Edit3 size={15} />Edit manifest</Button>
+        </>}
+      />
+      {isClosed && <div className="issue-caution mb-4" role="status"><LockKeyhole size={16}/><p><strong>Shipped manifest.</strong> It has left the origin hub, is excluded from active warehouse shipments, and remains locked in history while tracking continues.</p></div>}
+      {manifest.isArrivalOverdue && !manifest.actualArrivalAt && <div className="issue-caution danger mb-4" role="alert"><Clock3 size={16}/><p><strong>Expected arrival reached.</strong> This manifest has not been updated to Arrived. Verify the carrier movement and publish the correct tracking state.</p></div>}
+      {manifest.actualArrivalAt && <div className="manifest-arrival-summary mb-4" role="status"><CheckCircle2 size={17}/><div><strong>{arrivalPerformanceLabel(manifest)}</strong><span>Actual arrival: {manifestDateTimeLabel(manifest.actualArrivalAt)} · Expected: {manifest.clearedDate ? manifestDateLabel(manifest.clearedDate) : 'not confirmed'}</span></div><Button onClick={() => setEtaManifest(manifest)}><Clock3 size={14}/>Correct ETA</Button></div>}
+      <div className="print-note no-print"><Printer size={15} /><span>The clean PDF contains the shareable manifest details. The Excel workbook contains the full authorised operational report.</span></div>
+      <div className="workspace-grid">
+        <ManifestSheet manifest={manifest} readOnly={isClosed} onEditLine={(line) => editLine(manifest, line)} onDeleteLine={requestDelete} onDownloadReport={() => downloadDocument(manifest, 'report')} />
+        <aside className="no-print">
+          <Card>
+            <SectionHeader title="Manifest identity" description="Preparing manifests stay at the hub; departure moves them permanently into shipped history" />
+            <div className="detail-list">
+              <div className="detail-row"><span>Manifest state</span><StatusPill tone={isClosed ? 'slate' : 'amber'}>{manifestOperationalLabel(manifest.operationalStatus)}</StatusPill></div>
+              <div className="detail-row"><span>Shipment status</span><StatusPill tone={manifestJourneyTone(manifest.trackingStatus)}>{manifestJourneyLabel(manifest.trackingStatus)}</StatusPill></div>
+              <div className="detail-row"><span>Manifest number</span><strong>{manifest.manifestNumber}</strong></div>
+              <div className="detail-row"><span>Method</span><strong>{manifest.mode}</strong></div>
+              <div className="detail-row"><span>Route</span><strong>{routeLabel(manifest)}</strong></div>
+              <div className="detail-row"><span>{manifestReferenceLabel(manifest.mode)}</span><strong>{manifestReference(manifest) || 'Not supplied'}</strong></div>
+              <div className="detail-row"><span>Expected arrival</span><strong>{manifest.clearedDate ? manifestDateLabel(manifest.clearedDate) : 'Not confirmed'}</strong></div>
+              <div className="detail-row"><span>Actual arrival</span><strong>{manifest.actualArrivalAt ? manifestDateTimeLabel(manifest.actualArrivalAt) : 'Not arrived'}</strong></div>
+              <div className="detail-row"><span>Arrival result</span><strong className={`manifest-arrival-state ${arrivalPerformanceClass(manifest)}`}>{arrivalPerformanceLabel(manifest)}</strong></div>
+            </div>
+            <Button className="w-full mt-3" onClick={() => setEtaManifest(manifest)}><Clock3 size={14} />Update expected arrival</Button>
+            <Button disabled={isClosed} className="w-full mt-3" onClick={() => editManifest(manifest)}><Edit3 size={14} />Edit manifest details</Button>
+          </Card>
+          <Card className="mt-3">
+            <SectionHeader title="Customer shipments" description={isClosed ? 'Departed shipment list is locked' : 'Choose one or more matching shipments'} />
+            <div className="manifest-handover-cards">
+              <div className="handover-card collection"><UserRound size={16} /><div><strong>{pickupCount} pickup{pickupCount === 1 ? '' : 's'}</strong><span>Customer collects from the hub</span></div></div>
+              <div className="handover-card delivery"><MapPin size={16} /><div><strong>{deliveryCount} deliver{deliveryCount === 1 ? 'y' : 'ies'}</strong><span>Package leaves the hub for delivery</span></div></div>
+            </div>
+            <Button disabled={isClosed} className="w-full mt-3" onClick={() => addLine(manifest)}><Plus size={14} />Select shipments</Button>
+          </Card>
+          <Card className="mt-3"><SectionHeader title="Create another manifest" description="Air and Sea stay separated" /><Button className="w-full" onClick={newManifest}><FilePlus2 size={14} />Create route manifest</Button></Card>
+        </aside>
+      </div>
+      {!isClosed && (editorLineId === null && editorManifest
+        ? <AttachShipmentsDrawer open={editorOpen} manifest={editorManifest} onClose={closeEditor}/>
+        : <ManifestEditor open={editorOpen} manifest={editorManifest} initialLineId={editorLineId} onClose={closeEditor}/>)}
+      <ConfirmDialog open={!isClosed && Boolean(deleteTarget)} onClose={() => setDeleteTarget(null)} onConfirm={confirmDelete} title="Remove this customer package?" description={`${deleteTarget?.shipmentNumber || deleteTarget?.trackingNumber || ''} · ${deleteTarget?.clientName ?? ''} will be removed from ${manifest.manifestNumber}.`} impact="The shipment, protected invoice and receipts stay in their own records. Only this manifest entry is removed, and the change is recorded in the audit history." phrase="REMOVE" confirmLabel="Remove package" />
+      <EtaRevisionDrawer manifest={etaManifest} onClose={() => setEtaManifest(null)}/>
+    </>
   }
 
   const exportRows = filtered.flatMap(manifestReportRows)
   const airCount = manifests.filter((item) => item.mode === 'Air').length
   const seaCount = manifests.filter((item) => item.mode === 'Sea').length
-  const routeCount = new Set(manifests.map(routeLaneLabel)).size
+  const pendingCount = manifests.filter((item) => item.operationalStatus === 'Pending').length
+  const closedCount = manifests.filter((item) => item.operationalStatus === 'Closed').length
   const visibleModes: Manifest['mode'][] = modeFilter === 'All' ? ['Air', 'Sea'] : [modeFilter]
+  const filtersActive = registerView !== 'Preparing manifests' || modeFilter !== 'All' || directionFilter !== 'All routes' || Boolean(query || dateFrom || dateTo)
+  const resetFilters = () => {
+    setRegisterView('Preparing manifests')
+    setModeFilter('All')
+    setDirectionFilter('All routes')
+    setQuery('')
+    setDateFrom('')
+    setDateTo('')
+  }
 
-  return <><PageHeader eyebrow="Operations · Country-route manifests" title="Manifests organised by country, method and date" description="One country-to-country Air or Sea manifest covers every delivery city in that corridor." actions={<><ExportMenu filename="all-shipment-manifests" rows={exportRows} /><Button variant="primary" onClick={newManifest}><FilePlus2 size={15} />Create manifest</Button></>} />
-    <div className="mini-stat-grid">{[{ label: 'All shipments', value: String(manifests.length), meta: 'Every shipment manifest', icon: FileSpreadsheet }, { label: 'Route directions', value: String(routeCount), meta: 'Back and forth kept separate', icon: Link2 }, { label: 'Air shipments', value: String(airCount), meta: 'Separate Air manifests', icon: Plane }, { label: 'Sea shipments', value: String(seaCount), meta: 'Separate Sea manifests', icon: Ship }].map((item) => { const Icon = item.icon; return <Card className="mini-stat" key={item.label}><div className="mini-stat-head"><span>{item.label}</span><Icon size={15} /></div><strong>{item.value}</strong><small>{item.meta}</small></Card> })}</div>
-    <div className="manifest-filter-stack"><div className="manifest-register-tools"><div className="tabs" aria-label="Shipment method filter">{(['All', 'Air', 'Sea'] as ModeFilter[]).map((item) => <button type="button" className={`tab ${modeFilter === item ? 'active' : ''}`} key={item} onClick={() => setModeFilter(item)}>{item === 'Air' && <Plane size={13} />} {item === 'Sea' && <Ship size={13} />} {item === 'All' ? 'Show Air and Sea' : `${item} only`}</button>)}</div><div className="search-field"><Search size={15} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Manifest, invoice, customer or delivery city…" /></div></div><div className="form-grid"><div><label className="field-label" htmlFor="manifest-date-from">From date</label><input id="manifest-date-from" className="field-input" type="date" value={dateFrom} max={dateTo || undefined} onChange={(event) => setDateFrom(event.target.value)}/></div><div><label className="field-label" htmlFor="manifest-date-to">To date</label><input id="manifest-date-to" className="field-input" type="date" value={dateTo} min={dateFrom || undefined} onChange={(event) => setDateTo(event.target.value)}/></div>{(dateFrom || dateTo) && <div><label className="field-label">Date filter</label><Button onClick={() => {setDateFrom('');setDateTo('')}}>Clear dates</Button></div>}</div><div className="manifest-route-switch" aria-label="Shipment country route direction"><button type="button" className={directionFilter === 'All routes' ? 'active' : ''} onClick={() => setDirectionFilter('All routes')}>All country routes <small>{manifests.length}</small></button>{directions.map((direction) => <button type="button" className={directionFilter === direction ? 'active' : ''} key={direction} onClick={() => setDirectionFilter(direction)}>{direction}<small>{manifests.filter((item) => routeLaneLabel(item) === direction).length}</small></button>)}</div></div>
+  return <><PageHeader eyebrow="Operations · Country-route manifests" title="Manifests organised by country, method and date" description="Prepare loads at the origin hub, then keep every departed load permanently in shipped-manifest history." actions={<><ExportMenu filename="shipment-manifests" rows={exportRows} /><Button variant="primary" onClick={newManifest}><FilePlus2 size={15} />Create manifest</Button></>} />
+    <div className="mini-stat-grid">{[{ label: 'All manifests', value: String(manifests.length), meta: 'Preparing and shipped history', icon: FileSpreadsheet }, { label: 'Preparing manifests', value: String(pendingCount), meta: 'Still physically at the origin hub', icon: CircleAlert }, { label: 'Shipped manifests', value: String(closedCount), meta: 'Departed, locked and kept in history', icon: LockKeyhole }, { label: 'Air manifests', value: String(airCount), meta: 'Separate Air loads', icon: Plane }, { label: 'Sea manifests', value: String(seaCount), meta: 'Separate Sea loads', icon: Ship }].map((item) => { const Icon = item.icon; return <Card className="mini-stat" key={item.label}><div className="mini-stat-head"><span>{item.label}</span><Icon size={15} /></div><strong>{item.value}</strong><small>{item.meta}</small></Card> })}</div>
+    <section className="manifest-filter-stack" aria-labelledby="manifest-filter-heading">
+      <div className="manifest-filter-header">
+        <div className="manifest-filter-title"><span><SlidersHorizontal size={18}/></span><div><small>Manifest filters</small><strong id="manifest-filter-heading">Find the exact load</strong></div></div>
+        <div className="manifest-filter-result"><span><strong>{filtered.length}</strong> result{filtered.length === 1 ? '' : 's'}</span><Button disabled={!filtersActive} onClick={resetFilters}><RotateCcw size={14}/>Reset</Button></div>
+      </div>
+      <div className="manifest-filter-groups">
+        <fieldset><legend>Register</legend><div className="tabs" aria-label="Manifest lifecycle register">{manifestRegisterViews.map((item) => <button type="button" className={`tab ${registerView === item ? 'active' : ''}`} key={item} onClick={() => { setRegisterView(item); setDirectionFilter('All routes') }}>{item === 'Shipped manifests' && <LockKeyhole size={13} />}{item}</button>)}</div></fieldset>
+        <fieldset><legend>Transport</legend><div className="tabs" aria-label="Shipment method filter">{(['All', 'Air', 'Sea'] as ModeFilter[]).map((item) => <button type="button" className={`tab ${modeFilter === item ? 'active' : ''}`} key={item} onClick={() => setModeFilter(item)}>{item === 'Air' && <Plane size={13} />}{item === 'Sea' && <Ship size={13} />}{item === 'All' ? 'Air and Sea' : item}</button>)}</div></fieldset>
+      </div>
+      <div className="manifest-filter-search"><label className="field-label" htmlFor="manifest-search">Search manifests</label><div className="search-field"><Search size={15}/><input id="manifest-search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Manifest, invoice, customer or delivery city…" /></div></div>
+      <div className="manifest-filter-range">
+        <div><label className="field-label" htmlFor="manifest-date-from">From date</label><input id="manifest-date-from" className="field-input" type="date" value={dateFrom} max={dateTo || undefined} onChange={(event) => setDateFrom(event.target.value)}/></div>
+        <div><label className="field-label" htmlFor="manifest-date-to">To date</label><input id="manifest-date-to" className="field-input" type="date" value={dateTo} min={dateFrom || undefined} onChange={(event) => setDateTo(event.target.value)}/></div>
+      </div>
+      <div className="manifest-filter-routes"><span className="field-label">Country route</span><div className="manifest-route-switch" aria-label="Shipment country route direction"><button type="button" className={directionFilter === 'All routes' ? 'active' : ''} onClick={() => setDirectionFilter('All routes')}>All country routes <small>{registerManifests.length}</small></button>{directions.map((direction) => <button type="button" className={directionFilter === direction ? 'active' : ''} key={direction} onClick={() => setDirectionFilter(direction)}>{direction}<small>{registerManifests.filter((item) => routeLaneLabel(item) === direction).length}</small></button>)}</div></div>
+    </section>
     {filtered.length ? <div className="manifest-mode-sections">{visibleModes.map((manifestMode) => {
       const modeItems = pages.pageItems.filter((item) => item.mode === manifestMode)
       if (!modeItems.length) return null
@@ -784,9 +1015,10 @@ export default function ManifestPage() {
         return result
       }, {})).sort(([a], [b]) => a.localeCompare(b))
       const ModeIcon = manifestMode === 'Air' ? Plane : Ship
-      return <section className={`manifest-mode-section ${manifestMode.toLowerCase()}`} key={manifestMode}><div className="manifest-mode-heading"><div className="manifest-mode-icon"><ModeIcon size={20} /></div><div><span>{manifestMode} freight only</span><h2>{manifestMode} shipment manifests</h2><p>{modeItems.length} shipment{modeItems.length === 1 ? '' : 's'} · {routeGroups.length} country route{routeGroups.length === 1 ? '' : 's'}</p></div></div><div className="manifest-route-lanes">{routeGroups.map(([route, routeItems]) => <section className="manifest-route-lane" key={`${manifestMode}-${route}`}><div className="manifest-route-heading"><div><MapPin size={16} /><div><span>Country route</span><h3>{route}</h3><p>All delivery cities in this country corridor</p></div></div><StatusPill tone={manifestMode === 'Air' ? 'blue' : 'green'}>{manifestMode} only</StatusPill></div><ManifestRouteDates items={routeItems} onOpen={(item) => navigate(`/operations/manifests/${item.id}`)} onEdit={editManifest} onPrint={(item) => downloadDocument(item, 'print')} onReport={(item) => downloadDocument(item, 'report')} /></section>)}</div></section>
+      return <section className={`manifest-mode-section ${manifestMode.toLowerCase()}`} key={manifestMode}><div className="manifest-mode-heading"><div className="manifest-mode-icon"><ModeIcon size={20} /></div><div><span>{manifestMode} freight only</span><h2>{manifestMode} shipment manifests</h2><p>{modeItems.length} manifest{modeItems.length === 1 ? '' : 's'} · {routeGroups.length} country route{routeGroups.length === 1 ? '' : 's'}</p></div></div><div className="manifest-route-lanes">{routeGroups.map(([route, routeItems]) => <section className="manifest-route-lane" key={`${manifestMode}-${route}`}><div className="manifest-route-heading"><div><MapPin size={16} /><div><span>Country route</span><h3>{route}</h3><p>All delivery cities in this country corridor</p></div></div><StatusPill tone={manifestMode === 'Air' ? 'blue' : 'green'}>{manifestMode} only</StatusPill></div><ManifestRouteDates items={routeItems} onOpen={(item) => navigate(`/operations/manifests/${item.manifestNumber}`)} onEdit={editManifest} onReviseEta={setEtaManifest} onPrint={(item) => downloadDocument(item, 'print')} onReport={(item) => downloadDocument(item, 'report')} /></section>)}</div></section>
     })}</div> : <Card><EmptyState icon={<Search size={22}/>} eyebrow={manifests.length ? 'No filter results':'Operations ready'} title={manifests.length ? 'No manifests match this view':'No manifests yet'} description={manifests.length ? 'Change the country route, date or Air and Sea filter.':'Create the first dated manifest after publishing a service route.'}/></Card>}
     <Pagination {...pages} itemLabel="manifests" />
     {editorLineId === null && editorManifest ? <AttachShipmentsDrawer open={editorOpen} manifest={editorManifest} onClose={closeEditor}/> : <ManifestEditor open={editorOpen} manifest={editorManifest} initialLineId={editorLineId} onClose={closeEditor}/>}
+    <EtaRevisionDrawer manifest={etaManifest} onClose={() => setEtaManifest(null)}/>
   </>
 }

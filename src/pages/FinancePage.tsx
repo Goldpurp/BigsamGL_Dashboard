@@ -1,3 +1,4 @@
+import { AppSelect } from '../components/AppSelect'
 import {
   BadgePoundSterling,
   BanknoteArrowDown,
@@ -10,7 +11,6 @@ import {
   MoreHorizontal,
   ReceiptPoundSterling,
   RefreshCw,
-  Search,
   ShieldAlert,
   Ship,
   WalletCards,
@@ -24,6 +24,7 @@ import {
   Drawer,
   EmptyState,
   ExportMenu,
+  FilterBar,
   PageHeader,
   Pagination,
   SectionHeader,
@@ -170,7 +171,7 @@ function InvoiceDrawer({
         : {
             title: "Invoice was not changed",
             detail:
-              "Checked item totals and settled money stay locked. Change payments through the ledger.",
+              "Item totals and payments already received cannot be changed here. Use Transactions to record a payment or correction.",
             tone: "danger",
           },
     );
@@ -230,7 +231,7 @@ function InvoiceDrawer({
                 <span>
                   {invoice.invoiceType === "Credit note"
                     ? "Credit used"
-                    : "Amount settled"}
+                    : "Amount paid"}
                 </span>
                 <strong>
                   {money(invoice.amount - invoice.balance, invoice.currency)}
@@ -275,13 +276,13 @@ function InvoiceDrawer({
                 </div>
               )}
               <div className="detail-row">
-                <span>Issuer and currency</span>
+                <span>Issued by / currency</span>
                 <strong>
                   {invoice.issuerBranch} · {invoice.currency}
                 </strong>
               </div>
               <div className="detail-row">
-                <span>Issued / due</span>
+                <span>Issued date / due date</span>
                 <strong>
                   {invoice.issued} / {invoice.due}
                 </strong>
@@ -295,7 +296,7 @@ function InvoiceDrawer({
               <div className="form-section">
                 <SectionHeader
                   title="Shipment manifest"
-                  description="The customer shipment can be attached after invoicing"
+                  description="See which manifest carries this shipment"
                 />
                 <Link
                   className="invoice-allocation-link"
@@ -318,8 +319,8 @@ function InvoiceDrawer({
                     </strong>
                     <span>
                       {manifest
-                        ? "Open the shipment to edit its carrier reference or package"
-                        : "Attach this booked shipment to an Air or Sea manifest later"}
+                        ? "Open the manifest to check or update the shipment details"
+                        : "Add this shipment to an Air or Sea manifest"}
                     </span>
                   </div>
                 </Link>
@@ -328,9 +329,9 @@ function InvoiceDrawer({
               <div className="issue-caution">
                 <ReceiptPoundSterling size={15} />
                 <p>
-                  <strong>Customer credit:</strong> the amount left is offered
-                  on this customer&apos;s next shipment in the same hub and
-                  currency. It is not paid out in cash.
+                  <strong>Customer credit:</strong> this amount can reduce the
+                  customer&apos;s next shipment cost in the same branch and
+                  currency. It is not a cash refund.
                 </p>
               </div>
             )}
@@ -338,9 +339,9 @@ function InvoiceDrawer({
               <div className="issue-caution">
                 <FilePlus2 size={15} />
                 <p>
-                  <strong>Continued from old records:</strong>{" "}
-                  {invoice.legacySource}. Editing creates a new change entry; it
-                  does not rewrite the source workbook.
+                  <strong>Imported from old records:</strong>{" "}
+                  {invoice.legacySource}. Any edit is saved in the activity log;
+                  the original workbook is not changed.
                 </p>
               </div>
             )}
@@ -350,9 +351,9 @@ function InvoiceDrawer({
             <div className="issue-caution">
               <ShieldAlert size={16} />
               <p>
-                <strong>Double-check before saving.</strong> The invoice number,
-                client, issuer, currency and settled money stay locked. Record
-                payments or reversals in the Money ledger.
+                <strong>Check before saving.</strong> The invoice number,
+                customer, branch, currency and payments already received cannot
+                be changed here. Use Transactions to record a payment or correction.
               </p>
             </div>
             <div className="form-grid mt-4">
@@ -382,7 +383,7 @@ function InvoiceDrawer({
                 <label className="field-label" htmlFor="edit-invoice-type">
                   Invoice type
                 </label>
-                <select
+                <AppSelect
                   id="edit-invoice-type"
                   className="field-select"
                   value={invoiceType}
@@ -393,7 +394,7 @@ function InvoiceDrawer({
                 >
                   <option>Sales invoice</option>
                   <option>Credit note</option>
-                </select>
+                </AppSelect>
                 {manifest && (
                   <small className="mt-1 block text-[8.5px] text-amber-700">
                     This invoice is protected because it is attached to a
@@ -403,9 +404,9 @@ function InvoiceDrawer({
               </div>
               <div>
                 <label className="field-label" htmlFor="edit-payment-status">
-                  Payment or credit state · ledger controlled
+                  Payment status (updated by transactions)
                 </label>
-                <select
+                <AppSelect
                   id="edit-payment-status"
                   className="field-select"
                   value={paymentStatus}
@@ -414,11 +415,11 @@ function InvoiceDrawer({
                   {paymentOptions.map((item) => (
                     <option key={item}>{item}</option>
                   ))}
-                </select>
+                </AppSelect>
               </div>
               <div>
                 <label className="field-label" htmlFor="edit-invoice-amount">
-                  Amount · {invoice.currency}
+                  Invoice amount · {invoice.currency}
                 </label>
                 <input
                   id="edit-invoice-amount"
@@ -438,9 +439,9 @@ function InvoiceDrawer({
               <div>
                 <label className="field-label" htmlFor="edit-invoice-balance">
                   {invoiceType === "Credit note"
-                    ? "Credit available"
-                    : "Balance"}{" "}
-                  · ledger controlled
+                    ? "Credit left"
+                    : "Amount still due"}{" "}
+                  (updated by transactions)
                 </label>
                 <input
                   id="edit-invoice-balance"
@@ -464,7 +465,7 @@ function InvoiceDrawer({
               </div>
               <div>
                 <label className="field-label" htmlFor="edit-invoice-currency">
-                  Currency from issuer
+                  Branch currency
                 </label>
                 <input
                   id="edit-invoice-currency"
@@ -482,8 +483,8 @@ function InvoiceDrawer({
         onClose={() => setConfirmOpen(false)}
         onConfirm={save}
         title="Update this invoice?"
-        description={`${invoice.id} will keep its client, number, issuer and currency.`}
-        impact={`Type: ${invoiceType}. Amount: ${amount} ${invoice.currency}. Payment: ${paymentStatus}. Balance: ${balance} ${invoice.currency}.`}
+        description={`${invoice.id} will keep its customer, number, branch and currency.`}
+        impact={`Type: ${invoiceType}. Invoice amount: ${amount} ${invoice.currency}. Payment status: ${paymentStatus}. Amount still due: ${balance} ${invoice.currency}.`}
         phrase="UPDATE"
         confirmLabel="Save invoice changes"
       />
@@ -666,8 +667,8 @@ export default function FinancePage() {
     <>
       <PageHeader
         eyebrow="Finance · Overview"
-        title="A clear view of invoices, all money received and company costs"
-        description="Figures update from the same shipment invoices and credit or debit records used across the app."
+        title="Invoices, payments and company costs"
+        description="See what customers were billed, what the company received, what it spent and what is still unpaid."
         actions={
           <>
             <ExportMenu
@@ -688,9 +689,9 @@ export default function FinancePage() {
         <div>
           <CircleDollarSign size={17} />
           <span>
-            <strong>One reporting view, original currencies kept</strong>
-            Manchester uses GBP, Lagos uses NGN and Guangzhou uses USD. Reports
-            keep the source currency.
+            <strong>View totals in one currency</strong>
+            Each branch keeps its own currency. The app converts totals for this
+            view without changing the original records.
           </span>
         </div>
         <div className="rate-values">
@@ -708,33 +709,33 @@ export default function FinancePage() {
       <div className="mini-stat-grid">
         {[
           {
-            label: `Invoiced revenue · ${currency}`,
+            label: `Total invoiced · ${currency}`,
             value: money(invoicedRevenue, currency, true),
-            meta: "Sales invoices less credit notes",
+            meta: "Sales invoices minus customer credit notes",
             icon: BanknoteArrowUp,
           },
           {
-            label: `All money received · ${currency}`,
+            label: `Money received · ${currency}`,
             value: money(paymentsReceived, currency, true),
-            meta: "Cash, card and bank payments only",
+            meta: "Cash, card and bank payments",
             icon: BadgePoundSterling,
           },
           {
-            label: `Open client balance · ${currency}`,
+            label: `Customers still owe · ${currency}`,
             value: money(localBalance, currency, true),
             meta: `${branchInvoices.filter((item) => item.invoiceType === "Sales invoice" && item.balance > 0).length} invoices still have money due`,
             icon: ReceiptPoundSterling,
           },
           {
-            label: `Customer credit available · ${currency}`,
+            label: `Customer credit left · ${currency}`,
             value: money(customerCreditAvailable, currency, true),
-            meta: "Kept for customers’ future shipments",
+            meta: "Can be used on future shipments",
             icon: WalletCards,
           },
           {
             label: `Company costs · ${currency}`,
             value: money(companyCosts, currency, true),
-            meta: "Cleared company debits",
+            meta: "Recorded debits (money spent)",
             icon: BanknoteArrowDown,
           },
         ].map((stat) => {
@@ -754,27 +755,27 @@ export default function FinancePage() {
       <div className="workspace-grid mb-3.5">
         <Card>
           <SectionHeader
-            title="Cash movement"
-            description={`Live credit and debit totals · ${currency}`}
+            title="Money received and spent"
+            description={`Credit means money received; debit means money spent · ${currency}`}
           />
           <div className="finance-chart">
             <div className="chart-summary">
               <div className="chart-stat">
-                <span>Net cash movement</span>
+                <span>Money left after costs</span>
                 <strong>{money(netCash, currency, true)}</strong>
                 <small>
                   {paymentsReceived
                     ? `${operatingMargin.toFixed(1)}% after recorded costs`
-                    : "No recorded credits yet"}
+                    : "No money received yet"}
                 </small>
               </div>
               <div className="chart-stat">
-                <span>Recorded margin</span>
+                <span>Amount left percentage</span>
                 <strong>{operatingMargin.toFixed(1)}%</strong>
-                <small>Based on recorded credits and debits</small>
+                <small>Share of received money left after costs</small>
               </div>
             </div>
-            <div className="bar-chart" aria-label="Six month cash movement">
+            <div className="bar-chart" aria-label="Money received and spent over six months">
               {cashFlow.map((item) => (
                 <div
                   className="bar-group"
@@ -804,11 +805,11 @@ export default function FinancePage() {
             <div className="finance-chart-legend">
               <span>
                 <i className="income" />
-                Credit
+                Credit (received)
               </span>
               <span>
                 <i className="expense" />
-                Debit
+                Debit (spent)
               </span>
             </div>
           </div>
@@ -837,65 +838,25 @@ export default function FinancePage() {
                 ))
               ) : (
                 <div className="finance-empty-note">
-                  No overdue invoices or purchase approvals in this hub view.
+                  No overdue invoices or purchase approvals need attention.
                 </div>
               )}
             </div>
           </Card>
         </aside>
       </div>
-      <div className="invoice-filters">
-        <div className="search-field">
-          <Search size={15} />
-          <input
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            placeholder="Invoice, client or type…"
-          />
-        </div>
-        <select
-          className="field-select"
-          value={typeFilter}
-          onChange={(event) => setTypeFilter(event.target.value)}
-        >
-          <option>All</option>
-          <option>Sales invoice</option>
-          <option>Credit note</option>
-        </select>
-        <select
-          className="field-select"
-          value={paymentFilter}
-          onChange={(event) => setPaymentFilter(event.target.value)}
-        >
-          <option>All</option>
-          {paymentOptions.map((item) => (
-            <option key={item}>{item}</option>
-          ))}
-        </select>
-        <select
-          className="field-select"
-          value={currencyFilter}
-          onChange={(event) => setCurrencyFilter(event.target.value)}
-        >
-          <option>All</option>
-          <option>GBP</option>
-          <option>NGN</option>
-          <option>CNY</option>
-        </select>
-        <select
-          className="field-select"
-          value={shipmentFilter}
-          onChange={(event) => setShipmentFilter(event.target.value)}
-        >
-          <option>All</option>
-          <option>Attached</option>
-          <option>Pending</option>
-        </select>
-        <Button size="sm" onClick={clearFilters}>
-          <Filter size={13} />
-          Clear
-        </Button>
-      </div>
+      <FilterBar
+        searchValue={query}
+        onSearchChange={setQuery}
+        searchPlaceholder="Search invoice, client or type…"
+        selects={[
+          { label: 'Invoice type', value: typeFilter, onChange: setTypeFilter, options: ['All', 'Sales invoice', 'Credit note'] },
+          { label: 'Payment status', value: paymentFilter, onChange: setPaymentFilter, options: ['All', ...paymentOptions] },
+          { label: 'Currency', value: currencyFilter, onChange: setCurrencyFilter, options: ['All', 'GBP', 'NGN', 'CNY'] },
+          { label: 'Manifest link', value: shipmentFilter, onChange: setShipmentFilter, options: ['All', 'Attached', 'Pending'] },
+        ]}
+        onClear={clearFilters}
+      />
       {visibleInvoices.length ? <Card className="data-card">
         <div className="table-scroll">
           <table className="data-table">
@@ -904,10 +865,10 @@ export default function FinancePage() {
                 <th>Invoice</th>
                 <th>Client</th>
                 <th>Type</th>
-                <th>Issuer</th>
-                <th>Amount</th>
-                <th>Payment</th>
-                <th>Shipment manifest</th>
+                <th>Issued by</th>
+                <th>Invoice amount</th>
+                <th>Payment status</th>
+                <th>Manifest</th>
                 <th />
               </tr>
             </thead>
@@ -958,8 +919,8 @@ export default function FinancePage() {
                       {money(invoice.amount, invoice.currency)}
                       <small className="block font-normal text-slate-400">
                         {invoice.invoiceType === "Credit note"
-                          ? "Available"
-                          : "Balance"}{" "}
+                          ? "Credit left"
+                          : "Still due"}{" "}
                         {money(invoice.balance, invoice.currency)}
                       </small>
                     </td>
@@ -976,15 +937,15 @@ export default function FinancePage() {
                           </strong>
                           <small className="text-slate-400">
                             {(manifest.mode === "Air" ? manifest.airwayBillNumber : manifest.containerNumber) ||
-                              "Transport reference not supplied"}
+                              "Transport number not added"}
                           </small>
                         </>
                       ) : invoice.invoiceType === "Credit note" ? (
                         <span className="text-slate-400">
-                          Not a shipment invoice
+                          Credit note only
                         </span>
                       ) : (
-                        <StatusPill tone="red">Manifest missing</StatusPill>
+                        <StatusPill tone="red">No manifest</StatusPill>
                       )}
                     </td>
                     <td>
@@ -1009,7 +970,7 @@ export default function FinancePage() {
           onPageSizeChange={pages.setPageSize}
           noun="invoices"
         />
-      </Card> : <Card><EmptyState icon={<FilePlus2 size={21}/>} eyebrow={invoices.length ? 'No filter results':'Invoice workspace ready'} title={invoices.length ? 'No finance invoices match':'No invoices yet'} description={invoices.length ? 'Clear the filters or search with fewer words.':'Invoices created from shipments and converted quotations will appear here automatically.'} action={invoices.length ? <Button onClick={clearFilters}><Filter size={13}/>Clear filters</Button> : undefined}/></Card>}
+      </Card> : <Card className="data-card"><EmptyState icon={<FilePlus2 size={21}/>} eyebrow={invoices.length ? 'No filter results':'Invoice list ready'} title={invoices.length ? 'No invoices match':'No invoices yet'} description={invoices.length ? 'Clear the filters or search with fewer words.':'Invoices created from shipments and converted quotations will appear here automatically.'} action={invoices.length ? <Button onClick={clearFilters}><Filter size={13}/>Clear filters</Button> : undefined}/><Pagination page={pages.page} pageSize={pages.pageSize} total={0} onPageChange={pages.setPage} onPageSizeChange={pages.setPageSize} noun="invoices"/></Card>}
       <InvoiceDrawer invoice={selected} onClose={() => setSearchParams({})} />
     </>
   );

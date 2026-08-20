@@ -1,85 +1,523 @@
-import { Anchor, CircleAlert, Container, Link2, MapPin, Plane, RefreshCw, Search, Ship, ShieldCheck } from 'lucide-react'
-import { useMemo, useState } from 'react'
-import { Link } from 'react-router-dom'
-import { Button, Card, EmptyState, ExportMenu, PageHeader, Pagination, StatusPill } from '../components/ui'
-import { MscTrackingPreview } from '../components/MscTrackingPreview'
-import { useApp } from '../context/AppContext'
-import { useOperations } from '../context/OperationsContext'
-import { usePagination } from '../hooks/usePagination'
-import { fetchMscTracking, isValidMscContainerNumber, type MscReferenceType } from '../lib/integration-adapters'
-import { userFacingError } from '../lib/api-client'
-import type { ExternalCarrierUpdate } from '../types'
+import { AppSelect } from "../components/AppSelect";
+import {
+  ArrowRight,
+  CheckCircle2,
+  CircleAlert,
+  ExternalLink,
+  Link2,
+  MapPin,
+  Plane,
+  RefreshCw,
+  Route,
+  ShieldCheck,
+  Ship,
+  UsersRound,
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Link } from "react-router-dom";
+import {
+  Button,
+  Card,
+  EmptyState,
+  ExportMenu,
+  FilterBar,
+  PageHeader,
+  Pagination,
+} from "../components/ui";
+import { useApp } from "../context/AppContext";
+import { useOperations } from "../context/OperationsContext";
+import { usePagination } from "../hooks/usePagination";
+import { userFacingError } from "../lib/api-client";
+import {
+  listCarrierTrackingOptions,
+  listManifestTracking,
+  type CarrierTrackingOption,
+  type ManifestTrackingConnection,
+} from "../lib/manifest-tracking";
+
+type TrackingFilter = "All" | "Needs setup" | "At warehouse" | "On the move" | "Arrived" | "Delivered" | "Needs attention";
+
+const formatDate = (value?: string | null) => {
+  if (!value) return "Not confirmed";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return new Intl.DateTimeFormat("en-GB", {
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+  }).format(date);
+};
+
+const connectionState = (
+  connection?: ManifestTrackingConnection,
+): Exclude<TrackingFilter, "All"> => {
+  if (!connection) return "Needs setup";
+  if (connection.status === "Delayed") return "Needs attention";
+  if (connection.status === "InTransit") return "On the move";
+  if (connection.status === "Arrived") return "Arrived";
+  if (connection.status === "Delivered") return "Delivered";
+  if (connection.status === "Connected") return "At warehouse";
+  return "Needs setup";
+};
+
+const stateClass = (state: Exclude<TrackingFilter, "All">) => {
+  if (state === "Needs attention") return "is-attention";
+  if (state === "Needs setup") return "is-pending";
+  return "is-ready";
+};
+
+const readableTrackingStatus = (
+  value?: ManifestTrackingConnection["status"],
+) => {
+  if (!value) return "Not connected";
+  return value.replace(/([a-z])([A-Z])/g, "$1 $2");
+};
 
 export default function OperationsTrackingPage() {
-  const { manifests, shipments } = useOperations()
-  const { notify } = useApp()
-  const [query, setQuery] = useState('')
-  const [mode, setMode] = useState('All')
-  const [mscReference, setMscReference] = useState('')
-  const [mscReferenceType, setMscReferenceType] = useState<MscReferenceType>('ContainerNumber')
-  const [mscUpdate, setMscUpdate] = useState<ExternalCarrierUpdate | null>(null)
-  const [mscFetching, setMscFetching] = useState(false)
-  const validMscReference = mscReferenceType !== 'ContainerNumber' ||
-    isValidMscContainerNumber(mscReference)
-  const rows = useMemo(() => manifests.map((manifest) => {
-    const shipment = shipments.find((item) => item.id === manifest.batchId || item.batch === manifest.manifestNumber || item.batch === manifest.shipmentName)
-    const provider = shipment?.carrier?.provider ?? manifest.containerName ?? ''
-    return { manifest, shipment, provider }
-  }).filter(({ manifest, shipment, provider }) => (mode === 'All' || manifest.mode === mode) && `${manifest.manifestNumber} ${manifest.containerNumber ?? ''} ${manifest.airwayBillNumber} ${manifest.portOfLoading} ${manifest.portOfDischarge} ${provider} ${shipment?.status ?? ''} ${shipment?.location ?? ''}`.toLowerCase().includes(query.toLowerCase())), [manifests, mode, query, shipments])
-  const pages = usePagination(rows, 10, `${query}-${mode}`)
-  const connected = rows.filter((item) => item.shipment).length
-  const delayed = rows.filter((item) => item.shipment?.status === 'Delayed').length
-  const exportRows = rows.map(({ manifest, shipment, provider }) => ({ Manifest:manifest.manifestNumber, Invoices:manifest.lineItems.map((line) => line.invoiceNumber).filter(Boolean).join(', '), TransportReference:manifest.mode === 'Air' ? manifest.airwayBillNumber : manifest.containerNumber ?? '', Method:manifest.mode, Route:`${manifest.portOfLoading} → ${manifest.portOfDischarge}`, ShippingCompany:provider || 'Not connected', ExternalTracking:shipment?.carrier?.externalTrackingNumber ?? manifest.containerNumber ?? '', Status:shipment?.status ?? 'Not connected', LastKnownPlace:shipment?.location ?? '', ExpectedDate:shipment?.eta ?? manifest.clearedDate ?? 'To be confirmed', LastCarrierCheck:shipment?.carrier?.lastSync ?? '' }))
-  const directMscMatch = useMemo(() => {
-    const clean = mscReference.trim().toLowerCase()
-    if (!clean) return null
-    return rows.find(({ manifest, shipment }) => [
-      manifest.containerNumber,
-      manifest.airwayBillNumber,
-      shipment?.carrier?.externalTrackingNumber,
-      shipment?.carrier?.containerNumber,
-      shipment?.carrier?.billOfLading,
-    ].some((value) => value?.toLowerCase().includes(clean))) ?? null
-  }, [mscReference, rows])
-  const fetchDirectMsc = async () => {
-    const clean = mscReference.trim().toUpperCase()
-    if (!clean) return
-    if (!validMscReference) {
-      notify({ title:'Check the container number', detail:'Use four letters followed by seven digits, for example DFSU7298082.' })
-      return
+  const { manifests, refreshOperations } = useOperations();
+  const { notify } = useApp();
+  const [query, setQuery] = useState("");
+  const [mode, setMode] = useState("All");
+  const [state, setState] = useState<TrackingFilter>("All");
+  const [selectedProvider, setSelectedProvider] = useState("MSC");
+  const [connections, setConnections] = useState<ManifestTrackingConnection[]>(
+    [],
+  );
+  const [carriers, setCarriers] = useState<CarrierTrackingOption[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  const load = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
+    const [trackingResult, carrierResult] = await Promise.allSettled([
+      listManifestTracking(),
+      listCarrierTrackingOptions(),
+    ]);
+    if (trackingResult.status === "fulfilled") {
+      setConnections(trackingResult.value);
+    } else if (!silent) {
+      setConnections([]);
     }
-    if (!directMscMatch?.manifest.id) {
-      notify({ title:'Choose a manifest first', detail:'Live MSC sync must be attached to a BiGSAM shipment manifest before it can be fetched.' })
-      return
+    if (carrierResult.status === "fulfilled") {
+      const directory = carrierResult.value;
+      setCarriers(directory);
+      setSelectedProvider((current) =>
+        directory.some((item) => item.provider === current)
+          ? current
+          : (directory[0]?.provider ?? "OTHER"),
+      );
+    } else if (!silent) {
+      setCarriers([]);
     }
-    setMscFetching(true)
-    try {
-      const update = await fetchMscTracking(directMscMatch?.manifest.id ?? 'direct-msc-lookup', clean, mscReferenceType)
-      setMscUpdate(update)
-      notify({ title:'MSC movement fetched', detail:`${clean} is now shown inside BiGSAM for staff review.` })
-    } catch (error) {
-      notify({ title:'MSC movement could not be fetched', detail:userFacingError(error), tone:'danger' })
-    } finally {
-      setMscFetching(false)
+    const failures = [
+      trackingResult.status === "rejected"
+        ? `Manifest movements: ${userFacingError(trackingResult.reason)}`
+        : "",
+      carrierResult.status === "rejected"
+        ? `Carrier links: ${userFacingError(carrierResult.reason)}`
+        : "",
+    ].filter(Boolean);
+    if (failures.length && !silent) {
+      notify({
+        title:
+          trackingResult.status === "rejected"
+            ? "Tracking records could not be loaded"
+            : "Carrier links could not be loaded",
+        detail: `${failures.join(" ")} The available part of the tracking workspace is still shown.`,
+        tone: "danger",
+      });
     }
-  }
-  return <>
-    <PageHeader eyebrow="Operations · Tracking" title="Track every manifest shipment" description="Connect each manifest to the partner moving it, check carrier updates and publish only confirmed information to clients." actions={<><ExportMenu filename="manifest-shipment-tracking" rows={exportRows}/><Button onClick={() => notify({ title:'Tracking check ready', detail:`${connected} linked shipments can be checked from their individual tracking records.` })}><RefreshCw size={14}/>Check connected services</Button></>}/>
-    <div className="finance-control-strip"><ShieldCheck size={17}/><div><strong>Third-party tracking stays server-side</strong><span>MSC and future carrier credentials are kept away from the browser. Staff check each fetched event before it reaches the customer website.</span></div></div>
-    <Card className="msc-direct-panel">
-      <div className="msc-direct-copy"><div className="integration-icon tone-blue"><Ship size={18}/></div><div><strong>Direct MSC lookup</strong><span>Enter the MSC container, booking or bill number. BiGSAM fetches the movement inside the app and keeps it internal until staff publish it.</span></div></div>
-      <div className="msc-direct-form"><select className="field-select compact-select" aria-label="MSC reference type" value={mscReferenceType} onChange={(event) => setMscReferenceType(event.target.value as MscReferenceType)}><option value="ContainerNumber">Container number</option><option value="BillOfLading">Bill of lading</option><option value="BookingNumber">Booking number</option></select><div className="search-field"><Container size={15}/><input value={mscReference} onChange={(event) => setMscReference(event.target.value.toUpperCase())} placeholder={mscReferenceType === 'ContainerNumber' ? 'DFSU7298082':'Enter the MSC reference'}/></div><Button loading={mscFetching} disabled={!mscReference.trim() || !validMscReference || !directMscMatch} onClick={() => void fetchDirectMsc()}><RefreshCw size={14}/>Fetch MSC</Button></div>
-      {mscReference.trim() && !validMscReference && <small className="text-red-600">Container numbers use four letters and seven digits, for example DFSU7298082.</small>}
-      <div className="msc-direct-meta"><StatusPill tone="green">Live MSC adapter</StatusPill>{directMscMatch && <span>Matched to {directMscMatch.manifest.manifestNumber} · {directMscMatch.manifest.mode}</span>}</div>
-      {mscUpdate && <MscTrackingPreview update={mscUpdate}/>}
-    </Card>
-    <div className="mini-stat-grid">{[
-      {label:'Manifest shipments',value:String(manifests.length),meta:'Air and sea records',icon:Anchor},
-      {label:'Tracking connected',value:String(manifests.filter((manifest) => shipments.some((item) => item.id === manifest.batchId || item.batch === manifest.manifestNumber || item.batch === manifest.shipmentName)).length),meta:'Ready for partner updates',icon:Link2},
-      {label:'Needs connection',value:String(manifests.filter((manifest) => !shipments.some((item) => item.id === manifest.batchId || item.batch === manifest.manifestNumber || item.batch === manifest.shipmentName)).length),meta:'Connect the carrier when supplied',icon:CircleAlert},
-      {label:'Delayed',value:String(delayed),meta:'Check and update linked clients',icon:CircleAlert},
-    ].map((item) => { const Icon=item.icon; return <Card className="mini-stat" key={item.label}><div className="mini-stat-head"><span>{item.label}</span><Icon size={15}/></div><strong>{item.value}</strong><small>{item.meta}</small></Card> })}</div>
-    <div className="toolbar"><div className="search-field"><Search size={15}/><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Shipment, carrier reference, manifest, company or place…"/></div><select className="field-select compact-select" aria-label="Tracking method" value={mode} onChange={(event) => setMode(event.target.value)}><option>All</option><option>Air</option><option>Sea</option></select></div>
-    {rows.length ? <Card className="data-card"><div className="table-scroll"><table className="data-table"><thead><tr><th>Manifest</th><th>Method & route</th><th>Shipping company</th><th>Partner tracking</th><th>Latest move</th><th>Expected arrival</th><th/></tr></thead><tbody>{pages.pageItems.map(({ manifest, shipment, provider }) => <tr key={manifest.id}><td><span className="table-id">{manifest.manifestNumber}</span><strong className="block text-slate-700">{manifest.lineItems.length} customer shipment{manifest.lineItems.length === 1 ? '':'s'}</strong><small className="block text-slate-400">{manifest.mode === 'Air' ? 'Air Waybill' : 'Container'} · {(manifest.mode === 'Air' ? manifest.airwayBillNumber : manifest.containerNumber) || 'Not supplied'}</small></td><td><div className="entity-cell"><div className="grid size-7 place-items-center rounded-lg bg-slate-100 text-slate-600">{manifest.mode === 'Air' ? <Plane size={13}/>:<Ship size={13}/>}</div><div><strong>{manifest.mode}</strong><span>{manifest.portOfLoading} → {manifest.portOfDischarge}</span></div></div></td><td><strong>{provider || 'Not connected'}</strong><small className="block text-slate-400">{shipment?.carrier ? `${shipment.carrier.provider} service` : (manifest.mode === 'Air' ? manifest.airwayBillNumber : manifest.containerNumber) || 'Not supplied'}</small></td><td>{shipment ? <><StatusPill tone={shipment.status === 'Delayed' ? 'red' : shipment.status === 'Delivered' ? 'green':'blue'}>{shipment.status}</StatusPill><small className="block text-slate-400">{shipment.carrier?.externalTrackingNumber ?? shipment.trackingNumber}</small></> : <StatusPill tone="amber">Not connected</StatusPill>}</td><td>{shipment ? <><span className="inline-flex items-center gap-1"><MapPin size={11}/>{shipment.location}</span><small className="block text-slate-400">{shipment.carrier?.lastSync ?? 'Internal update'}</small></> : <span className="text-slate-400">No carrier update yet</span>}</td><td>{shipment?.eta ?? manifest.clearedDate ?? 'To be confirmed'}</td><td>{shipment ? <Link className="button button-secondary button-sm" to={`/operations/shipments/${shipment.id}`}>Open tracking</Link>:<Link className="button button-secondary button-sm" to={`/operations/manifests/${manifest.id}`}>Connect</Link>}</td></tr>)}</tbody></table></div><Pagination page={pages.page} pageSize={pages.pageSize} total={rows.length} onPageChange={pages.setPage} onPageSizeChange={pages.setPageSize} noun="tracked manifests"/></Card> : <Card><EmptyState icon={<Ship size={21}/>} eyebrow={manifests.length ? 'No filter results':'Tracking workspace ready'} title={manifests.length ? 'No tracked manifests match':'No manifests ready for tracking'} description={manifests.length ? 'Clear the search or choose another transport method.':'Create a dated Air or Sea manifest first. Carrier references and movement updates will then appear here.'} action={<Link className="button button-primary button-sm" to="/operations/manifests">Open manifests</Link>}/></Card>}
-  </>
+    if (!silent) setLoading(false);
+    await refreshOperations();
+  }, [notify, refreshOperations]);
+
+  useEffect(() => {
+    void load();
+    const interval = globalThis.setInterval(() => void load(true), 30_000);
+    return () => globalThis.clearInterval(interval);
+  }, [load]);
+
+  const connectionsByManifest = useMemo(
+    () =>
+      new Map(
+        connections.map((connection) => [connection.manifestId, connection]),
+      ),
+    [connections],
+  );
+  const selectedCarrier = carriers.find(
+    (item) => item.provider === selectedProvider,
+  );
+  const allRows = useMemo(
+    () =>
+      manifests.map((manifest) => {
+        const connection = connectionsByManifest.get(manifest.id);
+        const provider =
+          connection?.shippingCompanyName ?? manifest.containerName ?? "";
+        return {
+          manifest,
+          connection,
+          provider,
+          state: connectionState(connection),
+        };
+      }),
+    [connectionsByManifest, manifests],
+  );
+  const rows = useMemo(
+    () =>
+      allRows.filter(
+        ({ manifest, connection, provider, state: rowState }) =>
+          (mode === "All" || manifest.mode === mode) &&
+          (state === "All" || rowState === state) &&
+          `${manifest.manifestNumber} ${manifest.lineItems.map((line) => line.invoiceNumber).join(" ")} ${manifest.containerNumber ?? ""} ${manifest.airwayBillNumber} ${manifest.portOfLoading} ${manifest.portOfDischarge} ${provider} ${connection?.externalReference ?? ""} ${connection?.status ?? ""} ${connection?.lastKnownPlace ?? ""}`
+            .toLowerCase()
+            .includes(query.trim().toLowerCase()),
+      ),
+    [allRows, mode, query, state],
+  );
+  const pages = usePagination(rows, 10, `${query}-${mode}-${state}`);
+  const connectedCount = allRows.filter((item) => item.connection).length;
+  const publishedCount = allRows.filter(
+    (item) => item.connection?.lastKnownPlace,
+  ).length;
+  const attentionCount = allRows.filter(
+    (item) => item.state === "Needs attention",
+  ).length;
+  const exportRows = rows.map(({ manifest, connection, provider }) => ({
+    Manifest: manifest.manifestNumber,
+    Invoices: manifest.lineItems
+      .map((line) => line.invoiceNumber)
+      .filter(Boolean)
+      .join(", "),
+    Method: manifest.mode,
+    Route: `${manifest.portOfLoading} → ${manifest.portOfDischarge}`,
+    ShippingCompany: provider || "Not connected",
+    CarrierReference: connection?.externalReference ?? "",
+    Status: connection?.status ?? "Not connected",
+    PublishedLocation: connection?.lastKnownPlace ?? "",
+    ExpectedDate:
+      connection?.estimatedAt ?? manifest.clearedDate ?? "To be confirmed",
+  }));
+
+  return (
+    <>
+      <PageHeader
+        eyebrow="Operations · Tracking"
+        title="Track every manifest. Publish one clear journey."
+        description="Carrier details stay inside BiGSAM. Customers see only the checked movements published against their invoice number."
+        actions={
+          <>
+            <Button size="sm" onClick={() => void load()} loading={loading}>
+              <RefreshCw size={13} />
+              Refresh
+            </Button>
+            <ExportMenu filename="manifest-tracking" rows={exportRows} />
+          </>
+        }
+      />
+
+      <section className="tracking-command-hero">
+        <div className="tracking-command-copy">
+          <span className="tracking-command-kicker">
+            <ShieldCheck size={13} />
+            Controlled customer updates
+          </span>
+          <h2>One staff check updates every linked customer.</h2>
+          <p>
+            Choose a manifest, confirm its movement on the carrier website, then
+            publish the same approved update to all invoices inside that
+            manifest.
+          </p>
+          <div className="tracking-command-flow" aria-label="Tracking workflow">
+            <div>
+              <span>1</span>
+              <strong>Choose manifest</strong>
+              <small>Air and Sea stay separate</small>
+            </div>
+            <i aria-hidden="true" />
+            <div>
+              <span>2</span>
+              <strong>Check carrier</strong>
+              <small>Reference remains private</small>
+            </div>
+            <i aria-hidden="true" />
+            <div>
+              <span>3</span>
+              <strong>Publish update</strong>
+              <small>Customers track by invoice</small>
+            </div>
+          </div>
+        </div>
+        <div className="tracking-carrier-launcher">
+          <div className="tracking-carrier-launcher-head">
+            <div className="tracking-carrier-icon">
+              <ExternalLink size={18} />
+            </div>
+            <div>
+              <span>Carrier check</span>
+              <strong>Open an official tracking page</strong>
+            </div>
+          </div>
+          <p>
+            Use the carrier only to verify the movement. Return here to write
+            the BiGSAM customer update.
+          </p>
+          <div className="tracking-carrier-launcher-form">
+            <AppSelect
+              aria-label="Carrier tracking website"
+              value={selectedProvider}
+              onChange={(event) => setSelectedProvider(event.target.value)}
+            >
+              {carriers
+                .filter((item) => item.trackingPageUrl)
+                .map((item) => (
+                  <option value={item.provider} key={item.provider}>
+                    {item.name}
+                  </option>
+                ))}
+            </AppSelect>
+            {selectedCarrier?.trackingPageUrl ? (
+              <a
+                className="button button-primary button-md"
+                href={selectedCarrier.trackingPageUrl}
+                target="_blank"
+                rel="noreferrer"
+              >
+                <ExternalLink size={14} />
+                Open {selectedCarrier.name}
+              </a>
+            ) : (
+              <Button disabled>Loading carriers…</Button>
+            )}
+          </div>
+          <small>
+            <ShieldCheck size={12} />
+            No carrier reference is shown on the customer website.
+          </small>
+        </div>
+      </section>
+
+      <div className="tracking-summary-grid">
+        {[
+          {
+            label: "Route manifests",
+            value: manifests.length,
+            detail: "Available in this hub",
+            icon: Route,
+            tone: "slate",
+          },
+          {
+            label: "Carrier connected",
+            value: connectedCount,
+            detail: "Ready for staff checks",
+            icon: Link2,
+            tone: "green",
+          },
+          {
+            label: "Published journeys",
+            value: publishedCount,
+            detail: "Visible by invoice number",
+            icon: CheckCircle2,
+            tone: "blue",
+          },
+          {
+            label: "Needs attention",
+            value: attentionCount,
+            detail: "Delay or issue to review",
+            icon: CircleAlert,
+            tone: "red",
+          },
+        ].map((item) => {
+          const Icon = item.icon;
+          return (
+            <Card
+              className={`tracking-summary-card tone-${item.tone}`}
+              key={item.label}
+            >
+              <div>
+                <span>{item.label}</span>
+                <strong>{item.value}</strong>
+                <small>{item.detail}</small>
+              </div>
+              <Icon size={18} />
+            </Card>
+          );
+        })}
+      </div>
+
+      <FilterBar
+        searchValue={query}
+        onSearchChange={setQuery}
+        searchPlaceholder="Search manifest, invoice, route, carrier or location…"
+        selects={[
+          {
+            label: "Method",
+            value: mode,
+            onChange: setMode,
+            options: ["All", "Air", "Sea"],
+          },
+          {
+            label: "Tracking state",
+            value: state,
+            onChange: (value) => setState(value as TrackingFilter),
+            options: ["All", "Needs setup", "At warehouse", "On the move", "Arrived", "Delivered", "Needs attention"],
+          },
+        ]}
+        onClear={() => {
+          setQuery("");
+          setMode("All");
+          setState("All");
+        }}
+      />
+
+      {rows.length ? (
+        <div className="tracking-manifest-results">
+          <div className="tracking-results-head">
+            <div>
+              <strong>Manifest tracking</strong>
+              <span>
+                {rows.length} result{rows.length === 1 ? "" : "s"} in the
+                current hub view
+              </span>
+            </div>
+            <small>
+              Carrier data is private · customer updates are published by BiGSAM
+            </small>
+          </div>
+          <div className="tracking-manifest-list">
+            {pages.pageItems.map(
+              ({ manifest, connection, provider, state: rowState }) => {
+                const ModeIcon = manifest.mode === "Air" ? Plane : Ship;
+                return (
+                  <Link
+                    className="tracking-manifest-card"
+                    to={`/operations/shipments/${manifest.manifestNumber}`}
+                    key={manifest.id}
+                  >
+                    <div
+                      className={`tracking-manifest-mode mode-${manifest.mode.toLowerCase()}`}
+                    >
+                      <ModeIcon size={19} />
+                      <span>{manifest.mode}</span>
+                    </div>
+                    <div className="tracking-manifest-identity">
+                      <div>
+                        <span>{manifest.manifestNumber}</span>
+                        <strong>
+                          {manifest.portOfLoading} <ArrowRight size={13} />{" "}
+                          {manifest.portOfDischarge}
+                        </strong>
+                      </div>
+                      <small>
+                        {formatDate(manifest.manifestDate)} ·{" "}
+                        {manifest.lineItems.length} linked invoice
+                        {manifest.lineItems.length === 1 ? "" : "s"}
+                      </small>
+                    </div>
+                    <div className="tracking-manifest-facts">
+                      <div>
+                        <UsersRound size={14} />
+                        <span>Customers</span>
+                        <strong>
+                          {manifest.lineItems.length} shipment
+                          {manifest.lineItems.length === 1 ? "" : "s"}
+                        </strong>
+                      </div>
+                      <div>
+                        <Link2 size={14} />
+                        <span>Carrier check</span>
+                        <strong>{provider || "Not connected"}</strong>
+                        <small>
+                          {connection?.externalReference ||
+                            "Reference required"}
+                        </small>
+                      </div>
+                      <div>
+                        <MapPin size={14} />
+                        <span>Customer update</span>
+                        <strong>
+                          {connection?.lastKnownPlace || "Not published yet"}
+                        </strong>
+                        <small>
+                          {connection
+                            ? `Status: ${readableTrackingStatus(connection.status)}`
+                            : "Connect a carrier first"}
+                        </small>
+                      </div>
+                      <div>
+                        <CheckCircle2 size={14} />
+                        <span>Expected arrival</span>
+                        <strong>
+                          {formatDate(
+                            connection?.estimatedAt ?? manifest.clearedDate,
+                          )}
+                        </strong>
+                      </div>
+                    </div>
+                    <div className="tracking-manifest-action">
+                      <span
+                        className={`tracking-state-text ${stateClass(rowState)}`}
+                      >
+                        {rowState}
+                      </span>
+                      <span>
+                        Open tracking <ArrowRight size={13} />
+                      </span>
+                    </div>
+                  </Link>
+                );
+              },
+            )}
+          </div>
+          <Pagination
+            page={pages.page}
+            pageSize={pages.pageSize}
+            total={rows.length}
+            onPageChange={pages.setPage}
+            onPageSizeChange={pages.setPageSize}
+            noun="tracked manifests"
+          />
+        </div>
+      ) : (
+        <Card>
+          <EmptyState
+            icon={<Ship size={21} />}
+            eyebrow={loading ? "Loading tracking" : "Tracking workspace ready"}
+            title={
+              loading
+                ? "Loading manifest tracking…"
+                : manifests.length
+                  ? "No manifests match"
+                  : "No manifests ready for tracking"
+            }
+            description={
+              loading
+                ? "Loading the carrier directory and BiGSAM movement history."
+                : manifests.length
+                  ? "Clear the filters or choose another tracking state."
+                  : "Create an Air or Sea manifest to begin its customer journey."
+            }
+            action={
+              !loading ? (
+                <Link
+                  className="button button-primary button-sm"
+                  to="/operations/manifests"
+                >
+                  Open manifests
+                </Link>
+              ) : undefined
+            }
+          />
+        </Card>
+      )}
+      {!rows.length && (
+        <Pagination
+          page={pages.page}
+          pageSize={pages.pageSize}
+          total={0}
+          onPageChange={pages.setPage}
+          onPageSizeChange={pages.setPageSize}
+          noun="tracked manifests"
+        />
+      )}
+    </>
+  );
 }

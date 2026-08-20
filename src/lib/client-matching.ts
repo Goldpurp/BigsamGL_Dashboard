@@ -1,6 +1,7 @@
 import type { ClientIdentityDraft, ClientMatch, Customer, Invoice } from '../types'
+import { randomDocumentNumber } from './public-reference'
 
-export const FIRST_INVOICE_NUMBER = 'BGL0000INV'
+export const FIRST_INVOICE_NUMBER = 'BGL10000INV'
 
 export function normaliseName(value: string) {
   return value.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().replace(/\s+/g, ' ')
@@ -29,12 +30,8 @@ export function formatPersonName(value: string) {
     .replace(/(^|[\s'-])\p{L}/gu, (letter) => letter.toUpperCase())
 }
 
-export function nextCustomerNumber(existing: string[]) {
-  const highest = existing.reduce((max, value) => {
-    const match = /^(\d+)$/.exec(value.trim())
-    return match ? Math.max(max, Number(match[1])) : max
-  }, 0)
-  return String(highest + 1).padStart(6, '0')
+export function nextCustomerNumber(_existing: string[]) {
+  return randomDocumentNumber('CUS')
 }
 
 function similarity(first: string, second: string) {
@@ -82,15 +79,8 @@ export function findClientMatches(draft: ClientIdentityDraft, customers: Custome
   }).filter((match) => match.score > 0).sort((first, second) => second.score - first.score)
 }
 
-export function nextInvoiceNumber(existing: string[]) {
-  const highest = existing.reduce((max, value) => {
-    const normalised = normaliseInvoiceNumber(value)
-    const match = /^BGL(\d+)INV$/.exec(normalised)
-    if (!match) return max
-    const sequence = Number(match[1])
-    return Number.isFinite(sequence) ? Math.max(max, sequence) : max
-  }, -1)
-  return `BGL${String(highest + 1).padStart(4, '0')}INV`
+export function nextInvoiceNumber(_existing: string[]) {
+  return randomDocumentNumber('INV')
 }
 
 export function isValidInvoiceNumber(value: string) {

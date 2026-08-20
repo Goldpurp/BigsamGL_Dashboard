@@ -3,7 +3,7 @@ import type { LucideIcon } from 'lucide-react'
 export type Currency = 'GBP' | 'NGN' | 'USD' | 'EUR' | 'CNY'
 export type BranchId = 'all' | 'manchester' | 'lagos' | 'guangzhou'
 export type Tone = 'green' | 'amber' | 'blue' | 'red' | 'slate' | 'violet'
-export type UserRole = 'SuperAdmin' | 'Administrator' | 'OperationsManager' | 'SalesManager' | 'FinanceManager' | 'Staff'
+export type UserRole = 'MD' | 'Manager' | 'Supervisor' | 'Secretary' | 'LogisticsTeam'
 
 export interface NavItem {
   label: string
@@ -25,7 +25,7 @@ export interface Metric {
 }
 
 export type CustomerShipmentPaymentStatus = 'Paid' | 'Unpaid' | 'Partial'
-export type CustomerShipmentStatus = 'New' | 'At hub' | 'Ready to send' | 'On the way' | 'Delivered' | 'Cancelled'
+export type CustomerShipmentStatus = 'New' | 'At hub' | 'Ready to send' | 'On the way' | 'Arrived' | 'Delivered' | 'Cancelled'
 export type ShipmentPricingMethod = 'Weight' | 'Box sizes and items'
 
 export interface AirPackageMeasurement {
@@ -38,6 +38,8 @@ export interface AirPackageMeasurement {
   volumetricWeightKg: number
   chargeableWeightKg: number
   quantity: number
+  /** Discount applied to this package row before the final shipment discount. */
+  discountAmount?: number
 }
 
 export type SeaCargoSize = 'Extra small' | 'Small' | 'Medium' | 'Large' | 'Extra large' | 'Other'
@@ -49,6 +51,10 @@ export interface SeaCargoEntry {
   amount: number
   description?: string
   cataloguePriceId?: string
+  /** Discount applied to this Sea row before the final shipment discount. */
+  discountAmount?: number
+  /** Exact API classification used to distinguish box-only, item-only and mixed Sea pricing. */
+  chargeType?: 'BoxSize' | 'Item'
 }
 
 export interface ShipmentExtraCharge {
@@ -56,6 +62,8 @@ export interface ShipmentExtraCharge {
   description: string
   quantity: number
   unitPrice: number
+  /** Discount applied to this charge row before the final shipment discount. */
+  discountAmount?: number
 }
 
 export interface CustomerShipment {
@@ -87,6 +95,8 @@ export interface CustomerShipment {
   status: CustomerShipmentStatus
   departure: string
   branch: string
+  /** Immutable API creation timestamp used for permanent-ledger ordering. */
+  createdTimestamp?: string
   createdAt: string
   lastUpdate: string
   description?: string
@@ -111,6 +121,7 @@ export interface CustomerShipment {
     quantity: number
     unitPrice: number
     appliedUnitPrice?: number
+    discountAmount?: number
   }>
   appliedBasePrice?: number
   appliedPriceReason?: string
@@ -125,6 +136,8 @@ export interface CustomerShipment {
   handoverMethod?: 'Pickup' | 'Delivery'
   paymentMethod?: PaymentMethod
   city?: string
+  /** Optional final-delivery city, stored separately from the required state/province. */
+  deliveryCity?: string
   deliveryAddress?: string
   onwardCarrierName?: string
   onwardTrackingReference?: string
@@ -135,10 +148,12 @@ export interface CustomerShipment {
 /** Kept as a compatibility alias while older reports are moved to shipment wording. */
 export type Booking = CustomerShipment
 
-export type PickupBookingStatus = 'Booked' | 'Driver assigned' | 'Collected' | 'Cancelled'
+export type PickupBookingStatus = 'Booked' | 'Collected' | 'Cancelled'
 export type PickupPaymentStatus = 'Unpaid' | 'Part paid' | 'Paid'
 
 export interface PickupBooking {
+  /** Database identifier used only for API mutations. */
+  apiId?: string
   id: string
   rowVersion?: number
   customerId?: string
@@ -147,7 +162,7 @@ export interface PickupBooking {
   clientEmail: string
   pickupAddress: string
   city: string
-  itemType: 'Fragile' | 'Non-fragile'
+  itemType: 'Fragile' | 'Non-fragile' | 'Mixed'
   contents: string
   itemNotes?: string
   pickupDate: string
@@ -158,7 +173,6 @@ export interface PickupBooking {
   paymentMethod: PaymentMethod
   paymentStatus: PickupPaymentStatus
   status: PickupBookingStatus
-  assignedDriver?: string
   createdAt: string
   createdBy: string
   updatedAt?: string
@@ -183,6 +197,9 @@ export interface Customer {
   totalSpend: number
   referralCount: number
   loyaltyPoints: number
+  referredByCustomerId?: string
+  referredByName?: string
+  referredByClientNumber?: string
 }
 
 export interface ClientIdentityDraft {
@@ -251,6 +268,9 @@ export interface CargoIssueEvent {
 }
 
 export interface CargoIssue {
+  /** Database identifier used only when calling the API. Never display this value. */
+  apiId?: string
+  /** Staff-facing issue number. */
   id: string
   rowVersion?: number
   type: CargoIssueType
@@ -258,6 +278,8 @@ export interface CargoIssue {
   severity: 'Low' | 'Medium' | 'High' | 'Urgent'
   shipmentId: string
   trackingNumber: string
+  /** Optional invoice link used when an older API instance cannot resolve the shipment GUID yet. */
+  invoiceNumber?: string
   clientId?: string
   clientName: string
   expectedPieces: number
@@ -361,6 +383,8 @@ export interface ManifestLineItem {
 export interface Manifest {
   id: string
   rowVersion?: number
+  operationalStatus: 'Pending' | 'Closed'
+  trackingStatus: 'NotConnected' | 'Connected' | 'InTransit' | 'Delayed' | 'Arrived' | 'Delivered'
   serviceRouteId?: string
   batchId: string
   batchCode: string
@@ -370,6 +394,14 @@ export interface Manifest {
   manifestDate: string
   /** Expected destination arrival date. The API retains the legacy clearedDate key. */
   clearedDate?: string
+  /** Timestamp of the first official Arrived movement published for this manifest. */
+  actualArrivalAt?: string
+  /** Comparison of the actual arrival date with the current expected arrival date. */
+  arrivalPerformance?: 'Early' | 'On time' | 'Late'
+  /** Signed calendar-day difference: negative is early, positive is late. */
+  arrivalVarianceDays?: number
+  /** True when the expected arrival date has passed without an Arrived movement. */
+  isArrivalOverdue?: boolean
   mode: 'Air' | 'Sea'
   containerName?: string
   containerNumber?: string
@@ -428,7 +460,7 @@ export interface ClientHistoryItem {
   customerId: string
   year: number
   date: string
-  type: 'Shipment' | 'Invoice' | 'Payment' | 'Message' | 'Quote' | 'Profile'
+  type: 'Shipment' | 'Invoice' | 'Payment' | 'Quote' | 'Loyalty' | 'Profile'
   title: string
   detail: string
   reference: string
@@ -440,12 +472,16 @@ export interface InvoiceLineItem {
   quantity: number
   unit: string
   unitPrice: number
+  /** Discount applied to this invoice row before tax and invoice-wide discount. */
+  discountAmount?: number
   vatRate: number
 }
 
 export interface Invoice {
   id: string
   rowVersion?: number
+  /** Immutable API creation timestamp used for permanent-ledger ordering. */
+  createdAt?: string
   customerId: string
   customer: string
   invoiceType: InvoiceType
@@ -499,14 +535,32 @@ export type QuotationStatus = 'Draft' | 'Sent' | 'Accepted' | 'Expired' | 'Cance
 export interface QuotationLine {
   id: string
   description: string
+  /** The operational row represented by this quotation line. */
+  entryKind?: 'AirPackage' | 'SeaEntry' | 'Charge'
   quantity: number
   unitPrice: number
+  /** Discount applied to this quotation row before the quotation-wide discount. */
+  discountAmount?: number
+  /** Sea package classification retained when an accepted quote becomes a shipment. */
+  seaSize?: SeaCargoSize
+  /** Air package measurements are stored per physical item. */
+  actualWeightKg?: number
+  lengthCm?: number
+  widthCm?: number
+  heightCm?: number
+  /** Calculated totals are stored as an auditable quotation snapshot. */
+  volumetricWeightKg?: number
+  chargeableWeightKg?: number
+  /** Financial quantity, for example charged kilograms instead of physical packages. */
+  chargeableQuantity?: number
 }
 
 export interface Quotation {
   id: string
   apiId?: string
   rowVersion?: number
+  /** Immutable API creation timestamp used for permanent-ledger ordering. */
+  createdAt?: string
   customerId: string
   customerName: string
   branch: 'Manchester' | 'Lagos' | 'Guangzhou'
@@ -521,6 +575,8 @@ export interface Quotation {
   status: QuotationStatus
   createdBy: string
   note: string
+  goodsType?: 'Fragile' | 'Non-fragile' | 'Mixed'
+  contents?: string
   lines: QuotationLine[]
   subtotal?: number
   discountAmount?: number
@@ -545,6 +601,8 @@ export interface FinancialTransaction {
   receiptNumber?: string
   counterparty: string
   branch: string
+  /** Immutable API occurrence timestamp used for permanent-ledger ordering. */
+  createdAt?: string
   occurredAt: string
   status: TransactionStatus
   createdBy: string
@@ -555,6 +613,8 @@ export interface FinancialTransaction {
 
 export interface Receipt {
   receiptNumber: string
+  /** Immutable API issue timestamp used for permanent-ledger ordering. */
+  createdAt?: string
   invoiceId: string
   transactionId: string
   customerId: string
@@ -710,7 +770,7 @@ export interface StaffMember {
   email: string
   initials: string
   role: string
-  department: string
+  jobTitle: string
   branch: string
   status: 'Working' | 'Remote' | 'Offline'
   accountStatus: 'Active' | 'Suspended' | 'Pending' | 'Archived'
@@ -734,18 +794,39 @@ export interface AuditEvent {
   id: string
   actor: string
   initials: string
+  actorRole?: string
+  isAutomated?: boolean
   action: string
+  summary?: string
   entity: string
   entityId: string
+  recordName?: string
   location: string
   timestamp: string
+  occurredAt?: string
+  result?: 'Success' | 'Failed'
   tone: Tone
+  category?: 'Login' | 'Shipments' | 'Finance' | 'Access' | 'Sales' | 'Clients' | 'Operations'
+  description?: string
+  recordType?: string
+  clientNumber?: string
+  clientName?: string
+  clientEmail?: string
+  clientPhone?: string
+  amount?: number
+  currency?: string
+  device?: string
+  ipAddress?: string
+  isNewDevice?: boolean
+  integrityValid?: boolean
+  details?: Record<string, string>
 }
 
 export type SupplierStatus = 'Active' | 'On hold' | 'Under review'
 
 export interface Supplier {
   id: string
+  reference?: string
   name: string
   contactName: string
   phone: string
@@ -758,9 +839,11 @@ export interface Supplier {
   openBalance: number
   status: SupplierStatus
   lastOrder: string
+  countryCode?: string
+  taxNumber?: string
 }
 
-export type PurchaseOrderStatus = 'Draft' | 'Pending approval' | 'Approved' | 'Part received' | 'Received' | 'Cancelled'
+export type PurchaseOrderStatus = 'Draft' | 'Pending approval' | 'Approved' | 'Cancelled'
 
 export interface PurchaseOrderLine {
   id: string
@@ -769,8 +852,6 @@ export interface PurchaseOrderLine {
   quantity: number
   unit: string
   unitPrice: number
-  receivedQuantity: number
-  inventoryItemId?: string
 }
 
 export interface PurchaseOrder {
@@ -779,6 +860,7 @@ export interface PurchaseOrder {
   supplierName: string
   branch: 'Manchester' | 'Lagos' | 'Guangzhou'
   category: Supplier['category']
+  purchaseKind?: 'Goods' | 'Service' | 'Running cost'
   currency: Currency
   total: number
   status: PurchaseOrderStatus
@@ -791,49 +873,11 @@ export interface PurchaseOrder {
   lines: PurchaseOrderLine[]
 }
 
-export type InventoryStatus = 'In stock' | 'Low stock' | 'Out of stock' | 'Quarantine'
-
-export interface InventoryItem {
-  id: string
-  stockLevelId?: string
-  locationId?: string
-  sku: string
-  name: string
-  category: 'Packaging' | 'Labels' | 'Safety' | 'Office' | 'Handling' | 'Other'
-  branch: 'Manchester' | 'Lagos' | 'Guangzhou'
-  location: string
-  quantity: number
-  reserved: number
-  reorderPoint: number
-  unit: string
-  unitCost: number
-  currency: Currency
-  supplierId?: string
-  status: InventoryStatus
-  lastMovement: string
-}
-
-export type StockMovementType = 'Receipt' | 'Issue' | 'Transfer' | 'Adjustment' | 'Reservation' | 'Release'
-
-export interface StockMovement {
-  id: string
-  itemId: string
-  itemName: string
-  type: StockMovementType
-  quantity: number
-  fromLocation: string
-  toLocation: string
-  reference: string
-  reason: string
-  actor: string
-  occurredAt: string
-  resultingQuantity: number
-}
-
 export type ContactType = 'Client' | 'Supplier' | 'Director'
 
 export interface BusinessContact {
   id: string
+  publicReference: string
   type: ContactType
   name: string
   organisation: string
@@ -849,12 +893,13 @@ export type AppointmentType = 'Pickup' | 'Boss meeting' | 'Maintenance' | 'Suppl
 export type AppointmentStatus = 'Scheduled' | 'Confirmed' | 'In progress' | 'Completed' | 'Cancelled'
 
 export interface BusinessAppointment {
+  /** Database identifier used only when updating the appointment. */
+  apiId?: string
   id: string
   title: string
   type: AppointmentType
   date: string
   startTime: string
-  endTime: string
   timeZone: string
   branch: 'Manchester' | 'Lagos' | 'Guangzhou' | 'Online'
   location: string
@@ -866,4 +911,8 @@ export interface BusinessAppointment {
   status: AppointmentStatus
   reminderMinutes: number
   note: string
+  completedAt?: string
+  cancelledAt?: string
+  cancellationReason?: string
+  attendeeCount?: number
 }

@@ -1,5 +1,5 @@
 import { CircleAlert } from 'lucide-react'
-import { BrandArtwork } from './BrandLogo'
+import { DocumentCompanyHeader } from './DocumentCompanyHeader'
 import { branchIdFromText } from '../lib/branch-scope'
 import {
   branchDocumentInfo,
@@ -25,18 +25,8 @@ export function ReceiptPrint({ receipt, label = 'Client payment receipt' }: { re
     : receipt.settlementAccount || (receipt.paymentMethod === 'Cash' ? 'Branch cash till' : 'Company card settlement')
 
   return (
-    <div className="receipt-print-area">
-      <div className="receipt-document-head">
-        <BrandArtwork className="receipt-logo" />
-        <div className="receipt-reference-company">
-          <strong>{companyDocumentInfo.legalName.toUpperCase()}</strong>
-          <p><b>Manchester Address:</b> {companyDocumentInfo.manchesterAddress}</p>
-          <p><b>Lagos Address:</b> {companyDocumentInfo.lagosAddress}</p>
-          <p><b>Manchester Tel:</b> {companyDocumentInfo.manchesterPhone} <b>Lagos Tel:</b> {companyDocumentInfo.lagosPhone}</p>
-          <p><b>Email:</b> {companyDocumentInfo.email} <b>Website:</b> {companyDocumentInfo.website}</p>
-          <p><b>{companyDocumentInfo.companyNumber}</b> · <b>{companyDocumentInfo.vatNumber}</b></p>
-        </div>
-      </div>
+    <article className="invoice-print-area receipt-print-area">
+      <DocumentCompanyHeader />
 
       <div className="receipt-reference-title">
         <div><span>{label}</span><strong>{receipt.receiptNumber}</strong></div>
@@ -134,6 +124,6 @@ export function ReceiptPrint({ receipt, label = 'Client payment receipt' }: { re
         <span>System-generated receipt · verify with the receipt and invoice numbers</span>
         <span>{companyDocumentInfo.legalName} · {branch.name}</span>
       </footer>
-    </div>
+    </article>
   )
 }

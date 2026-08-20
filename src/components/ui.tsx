@@ -1,6 +1,8 @@
+import { AppSelect } from './AppSelect'
 import { motion } from 'motion/react'
-import { ArrowDownRight, ArrowUpRight, ChevronDown, ChevronLeft, ChevronRight, Download, Filter, FileJson, FileSpreadsheet, FileText, LoaderCircle, Minus, MoreHorizontal, Printer, Search, X, type LucideIcon } from 'lucide-react'
-import { useEffect, useId, useRef, useState, type ButtonHTMLAttributes, type HTMLAttributes, type ReactNode } from 'react'
+import { ArrowDownRight, ArrowUpRight, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Download, Filter, FileSpreadsheet, FileText, LoaderCircle, Minus, MoreHorizontal, Search, X, type LucideIcon } from 'lucide-react'
+import { useCallback, useEffect, useId, useRef, useState, type ButtonHTMLAttributes, type CSSProperties, type HTMLAttributes, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import { Link } from 'react-router-dom'
 import { useApp } from '../context/AppContext'
 import { apiClient } from '../lib/api-client'
@@ -17,13 +19,38 @@ interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: 'primary' | 'secondary' | 'ghost' | 'danger'
   size?: 'sm' | 'md' | 'icon'
   loading?: boolean
+  tooltip?: string
 }
 
-export function Button({ className, variant = 'secondary', size = 'md', loading, children, disabled, ...props }: ButtonProps) {
+export function Button({ className, variant = 'secondary', size = 'md', loading, tooltip, children, disabled, type = 'button', ...props }: ButtonProps) {
   return (
-    <button className={cn('button', `button-${variant}`, `button-${size}`, className)} disabled={disabled || loading} {...props}>
+    <button type={type} className={cn('button', `button-${variant}`, `button-${size}`, className)} data-tooltip={tooltip} disabled={disabled || loading} {...props}>
       {loading ? <LoaderCircle size={16} className="animate-spin" aria-hidden="true" /> : children}
     </button>
+  )
+}
+
+export function PdfDownloadButton({
+  children = 'Download PDF',
+  variant = 'primary',
+  loading,
+  ...props
+}: ButtonProps) {
+  const loadingLabel = typeof children === 'string'
+    ? `Preparing ${children}`
+    : 'Preparing PDF download'
+
+  return (
+    <Button
+      variant={variant}
+      loading={loading}
+      aria-label={loading ? loadingLabel : undefined}
+      aria-busy={loading || undefined}
+      {...props}
+    >
+      <Download size={15} aria-hidden="true" />
+      {children}
+    </Button>
   )
 }
 
@@ -33,8 +60,25 @@ export function StatusPill({ children, tone }: { children: ReactNode; tone?: Ton
   return <span className={cn('status-pill', toneClass[selectedTone])}>{children}</span>
 }
 
-export function Avatar({ initials, size = 'md', tone = 'blue' }: { initials: string; size?: 'sm' | 'md' | 'lg'; tone?: Tone }) {
-  return <span className={cn('avatar', `avatar-${size}`, toneClass[tone])} aria-hidden="true">{initials}</span>
+interface AvatarProps {
+  initials?: string
+  name?: string
+  size?: 'xs' | 'sm' | 'md' | 'lg' | 'xl'
+  tone?: Tone
+  className?: string
+  label?: string
+}
+
+function safeAvatarInitials(initials?: string, name?: string) {
+  const source=(initials?.trim()||name?.trim()||'')
+  const words=source.split(/\s+/).filter(Boolean)
+  const value=words.length>1 ? `${words[0][0]}${words[1][0]}` : source.slice(0,2)
+  return value.replace(/[^\p{L}\p{N}]/gu,'').toLocaleUpperCase().slice(0,2)||'•'
+}
+
+export function Avatar({ initials, name, size = 'md', tone = 'blue', className, label }: AvatarProps) {
+  const value=safeAvatarInitials(initials,name)
+  return <span className={cn('avatar', `avatar-${size}`, toneClass[tone], className)} role={label?'img':undefined} aria-label={label} aria-hidden={label?undefined:true}>{value}</span>
 }
 
 export function PageHeader({ eyebrow, title, description, actions }: { eyebrow?: string; title: string; description: string; actions?: ReactNode }) {
@@ -50,6 +94,51 @@ export function PageHeader({ eyebrow, title, description, actions }: { eyebrow?:
   )
 }
 
+export function WorkspaceSpotlight({
+  icon,
+  eyebrow,
+  title,
+  description,
+  badges = [],
+  guidance = [],
+  tone = 'teal',
+  className,
+}: {
+  icon: ReactNode
+  eyebrow: string
+  title: string
+  description: string
+  badges?: string[]
+  guidance?: string[]
+  tone?: 'teal' | 'blue' | 'amber' | 'violet'
+  className?: string
+}) {
+  const titleId = useId()
+
+  return (
+    <div className={cn('workspace-spotlight-group', className)}>
+      <section className={cn('workspace-spotlight', `workspace-spotlight-${tone}`)} aria-labelledby={titleId}>
+        <div className="workspace-spotlight-icon" aria-hidden="true">{icon}</div>
+        <div className="workspace-spotlight-copy">
+          <span>{eyebrow}</span>
+          <h2 id={titleId}>{title}</h2>
+          <p>{description}</p>
+        </div>
+        {badges.length > 0 && (
+          <div className="workspace-spotlight-badges" aria-label="Workspace highlights">
+            {badges.map((badge) => <span key={badge}>{badge}</span>)}
+          </div>
+        )}
+      </section>
+      {guidance.length > 0 && (
+        <div className="workspace-spotlight-guidance" aria-label="Workspace guidance">
+          {guidance.map((item) => <span key={item}>{item}</span>)}
+        </div>
+      )}
+    </div>
+  )
+}
+
 export function SectionHeader({ title, description, action }: { title: string; description?: string; action?: ReactNode }) {
   return (
     <div className="section-header">
@@ -57,6 +146,11 @@ export function SectionHeader({ title, description, action }: { title: string; d
       {action}
     </div>
   )
+}
+
+export function ReadOnlyValue({ value, empty = 'Not supplied', className, id }: { value?: ReactNode; empty?: ReactNode; className?: string; id?: string }) {
+  const shown = value === undefined || value === null || value === '' ? empty : value
+  return <div id={id} className={cn('readonly-value', className)} data-readonly="true"><span>{shown}</span><small>System value</small></div>
 }
 
 type FilterOption = string | { label: string; value: string }
@@ -76,7 +170,7 @@ export function FilterBar({
     label: string
     value: string
     onChange: (value: string) => void
-    options: FilterOption[]
+    options: ReadonlyArray<FilterOption>
     ariaLabel?: string
     disabled?: boolean
   }>
@@ -88,6 +182,8 @@ export function FilterBar({
       <div className="refined-filter-search">
         <Search size={16} />
         <input
+          type="search"
+          aria-label={searchPlaceholder}
           value={searchValue}
           onChange={(event) => onSearchChange(event.target.value)}
           placeholder={searchPlaceholder}
@@ -95,9 +191,10 @@ export function FilterBar({
       </div>
       <div className="refined-filter-selects">
         {selects.map((select) => (
-          <label key={select.label}>
+          <div className={cn('refined-filter-control', select.disabled && 'is-readonly')} key={select.label}>
             <span>{select.label}</span>
-            <select
+            <AppSelect
+              className="refined-filter-select"
               aria-label={select.ariaLabel ?? select.label}
               value={select.value}
               disabled={select.disabled}
@@ -108,8 +205,8 @@ export function FilterBar({
                 const label = typeof option === 'string' ? option : option.label
                 return <option key={value} value={value}>{label}</option>
               })}
-            </select>
-          </label>
+            </AppSelect>
+          </div>
         ))}
         <button className="refined-filter-clear" type="button" onClick={onClear}>
           <Filter size={14} />
@@ -166,6 +263,59 @@ export function Drawer({ open, onClose, title, description, children, footer, wi
   )
 }
 
+export function Modal({ open, onClose, title, description, children, footer, width = 'md' }: {
+  open: boolean
+  onClose: () => void
+  title: string
+  description?: string
+  children: ReactNode
+  footer?: ReactNode
+  width?: 'md' | 'lg'
+}) {
+  const panelRef = useRef<HTMLDivElement>(null)
+  const titleId = useId()
+  const descriptionId = useId()
+
+  useEffect(() => {
+    if (!open) return
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const previousOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    window.requestAnimationFrame(() => panelRef.current?.focus())
+    const containFocus = (event: KeyboardEvent) => {
+      if (event.key !== 'Tab' || !panelRef.current) return
+      const focusable = [...panelRef.current.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      )]
+      if (!focusable.length) { event.preventDefault(); panelRef.current.focus(); return }
+      const first = focusable[0]
+      const last = focusable[focusable.length - 1]
+      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus() }
+      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus() }
+    }
+    document.addEventListener('keydown', containFocus)
+    return () => {
+      document.removeEventListener('keydown', containFocus)
+      document.body.style.overflow = previousOverflow
+      previousFocus?.focus()
+    }
+  }, [open])
+
+  if (!open) return null
+  return <div className="overlay modal-center" role="presentation" onKeyDown={(event) => {
+    if (event.key === 'Escape') { event.stopPropagation(); onClose() }
+  }} onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
+    <motion.div ref={panelRef} tabIndex={-1} className={cn('app-modal', width === 'lg' && 'app-modal-lg')}
+      initial={{ opacity:0, scale:.98, y:10 }} animate={{ opacity:1, scale:1, y:0 }}
+      role="dialog" aria-modal="true" aria-labelledby={titleId}
+      aria-describedby={description ? descriptionId : undefined}>
+      <div className="app-modal-head"><div><span>BiGSAM activity record</span><h2 id={titleId}>{title}</h2>{description && <p id={descriptionId}>{description}</p>}</div><Button size="icon" variant="ghost" onClick={onClose} aria-label="Close dialog"><X size={19}/></Button></div>
+      <div className="app-modal-body">{children}</div>
+      {footer && <div className="app-modal-footer">{footer}</div>}
+    </motion.div>
+  </div>
+}
+
 export function DrawerHero({
   icon,
   title,
@@ -199,103 +349,237 @@ export function DrawerHero({
   )
 }
 
-export function ConfirmDialog({ open, onClose, onConfirm, title, description, impact, confirmLabel = 'Yes, continue', phrase }: { open: boolean; onClose: () => void; onConfirm: () => void; title: string; description: string; impact?: string; confirmLabel?: string; phrase?: string }) {
+export function ConfirmDialog({ open, onClose, onConfirm, title, description, impact, confirmLabel = 'Yes, continue', phrase, reasonField, pending = false }: { open: boolean; onClose: () => void; onConfirm: () => void; title: string; description: string; impact?: string; confirmLabel?: string; phrase?: string; reasonField?: { value: string; onChange: (value: string) => void; label: string; placeholder?: string; required?: boolean; minLength?: number; helperText?: string }; pending?: boolean }) {
   const [value, setValue] = useState('')
   const titleId = useId()
   const descriptionId = useId()
   useEffect(() => { if (!open) setValue('') }, [open])
   if (!open) return null
-  const allowed = !phrase || value.trim().toUpperCase() === phrase.toUpperCase()
-  return <div className="overlay modal-center" role="presentation" onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation();onClose() } }} onMouseDown={(event) => event.target === event.currentTarget && onClose()}><motion.div className="confirm-card" initial={{ opacity:0, scale:.97, y:8 }} animate={{ opacity:1, scale:1, y:0 }} role="alertdialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={descriptionId}><div className="confirm-icon"><X size={20} /></div><h2 id={titleId}>{title}</h2><p id={descriptionId}>{description}</p>{impact && <div className="confirm-impact"><strong>Check the effect</strong><span>{impact}</span></div>}{phrase && <div className="mt-4 text-left"><label className="field-label" htmlFor="confirm-phrase">Type {phrase} to confirm</label><input id="confirm-phrase" className="field-input" value={value} onChange={(event) => setValue(event.target.value)} autoComplete="off" autoFocus /></div>}<div className="mt-5 flex justify-end gap-2"><Button onClick={onClose}>Go back</Button><Button variant="danger" disabled={!allowed} onClick={() => { onConfirm(); setValue('') }}>{confirmLabel}</Button></div></motion.div></div>
+  const minimumReasonLength = reasonField?.minLength ?? 1
+  const reasonAllowed = !reasonField?.required || reasonField.value.trim().length >= minimumReasonLength
+  const allowed = (!phrase || value.trim() === phrase) && reasonAllowed
+  return <div className="overlay modal-center" role="presentation" onKeyDown={(event) => { if (event.key === 'Escape' && !pending) { event.stopPropagation();onClose() } }} onMouseDown={(event) => event.target === event.currentTarget && !pending && onClose()}><motion.div className="confirm-card" initial={{ opacity:0, scale:.97, y:8 }} animate={{ opacity:1, scale:1, y:0 }} role="alertdialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={descriptionId} aria-busy={pending}><div className="confirm-icon"><X size={20} /></div><h2 id={titleId}>{title}</h2><p id={descriptionId}>{description}</p>{impact && <div className="confirm-impact"><strong>Check the effect</strong><span>{impact}</span></div>}{reasonField && <div className="confirm-reason"><label className="field-label" htmlFor="confirm-reason">{reasonField.label}{reasonField.required && <span className="field-required"> *</span>}</label><textarea id="confirm-reason" className="field-textarea" value={reasonField.value} onChange={(event) => reasonField.onChange(event.target.value)} placeholder={reasonField.placeholder} autoFocus={!phrase}/>{reasonField.helperText && <small>{reasonField.helperText}</small>}</div>}{phrase && <div className="mt-4 text-left"><label className="field-label" htmlFor="confirm-phrase">Type {phrase} to confirm</label><input id="confirm-phrase" className="field-input" value={value} onChange={(event)=>setValue(event.target.value)} autoComplete="off" autoFocus disabled={pending}/></div>}<div className="mt-5 flex justify-end gap-2"><Button disabled={pending} onClick={onClose}>Go back</Button><Button variant="danger" disabled={!allowed||pending} onClick={() => { if (pending) return; onConfirm(); setValue('') }}>{confirmLabel}</Button></div></motion.div></div>
+}
+
+export function SuccessDialog({
+  open,
+  onClose,
+  title,
+  description,
+  eyebrow = 'Completed successfully',
+  reference,
+  referenceLabel = 'Reference',
+  summary,
+  acknowledgeLabel = 'Acknowledge',
+  secondaryAction,
+}: {
+  open: boolean
+  onClose: () => void
+  title: string
+  description: string
+  eyebrow?: string
+  reference?: string
+  referenceLabel?: string
+  summary?: string
+  acknowledgeLabel?: string
+  secondaryAction?: { label: string; onClick: () => void }
+}) {
+  const titleId = useId()
+  const descriptionId = useId()
+
+  if (!open) return null
+
+  return <div className="overlay modal-center" role="presentation" onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation();onClose() } }} onMouseDown={(event) => event.target === event.currentTarget && onClose()}><motion.div className="confirm-card success-card" initial={{ opacity:0, scale:.97, y:8 }} animate={{ opacity:1, scale:1, y:0 }} role="dialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={descriptionId}><div className="success-dialog-icon"><CheckCircle2 size={23} aria-hidden="true" /></div><p className="success-dialog-eyebrow">{eyebrow}</p><h2 id={titleId}>{title}</h2><p id={descriptionId}>{description}</p>{reference && <div className="success-dialog-reference"><span>{referenceLabel}</span><strong>{reference}</strong></div>}{summary && <div className="success-dialog-summary"><strong>Completed action</strong><span>{summary}</span></div>}<div className="mt-5 flex justify-end gap-2">{secondaryAction && <Button onClick={secondaryAction.onClick}>{secondaryAction.label}</Button>}<Button variant="primary" onClick={onClose} autoFocus><CheckCircle2 size={15} aria-hidden="true" />{acknowledgeLabel}</Button></div></motion.div></div>
+}
+
+interface DownloadChoice {
+  key: string
+  label: string
+  extension: string
+  description: string
+  icon: LucideIcon
+  loading?: boolean
+  disabled?: boolean
+  onSelect: () => void
+}
+
+const exclusiveMenuEvent = 'bigsam:exclusive-menu-open'
+let activeExclusiveMenuId: string | null = null
+let activeExclusiveMenuCloser: (() => void) | null = null
+
+function useExclusiveMenu(panelWidth = 286) {
+  const id = useId()
+  const ref = useRef<HTMLDivElement>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
+  const [open, setOpen] = useState(false)
+  const [panelStyle, setPanelStyle] = useState<CSSProperties>({ visibility:'hidden' })
+  const menuId = `menu-${id.replace(/:/g, '')}`
+
+  const close = useCallback(() => {
+    setOpen(false)
+    if (activeExclusiveMenuId === id) {
+      activeExclusiveMenuId = null
+      activeExclusiveMenuCloser = null
+    }
+  }, [id])
+
+  useEffect(() => {
+    const closeOtherMenu = (event: Event) => {
+      if ((event as CustomEvent<string>).detail !== id) close()
+    }
+    const closeOutside = (event: PointerEvent) => {
+      const target = event.target as Node
+      if (!ref.current?.contains(target) && !panelRef.current?.contains(target)) close()
+    }
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') close()
+    }
+    window.addEventListener(exclusiveMenuEvent, closeOtherMenu)
+    document.addEventListener('pointerdown', closeOutside)
+    document.addEventListener('keydown', closeOnEscape)
+    return () => {
+      window.removeEventListener(exclusiveMenuEvent, closeOtherMenu)
+      document.removeEventListener('pointerdown', closeOutside)
+      document.removeEventListener('keydown', closeOnEscape)
+      if (activeExclusiveMenuId === id) {
+        activeExclusiveMenuId = null
+        activeExclusiveMenuCloser = null
+      }
+    }
+  }, [close, id])
+
+  useEffect(() => {
+    if (!open) return
+    let animationFrame = 0
+    const placePanel = () => {
+      cancelAnimationFrame(animationFrame)
+      animationFrame = requestAnimationFrame(() => {
+        const trigger = ref.current?.getBoundingClientRect()
+        if (!trigger) return
+        const viewportPadding = 12
+        const gap = 8
+        const width = Math.min(panelWidth, window.innerWidth - viewportPadding * 2)
+        const measuredHeight = panelRef.current?.offsetHeight ?? 260
+        const left = Math.min(
+          Math.max(viewportPadding, trigger.right - width),
+          window.innerWidth - width - viewportPadding,
+        )
+        const spaceBelow = window.innerHeight - trigger.bottom - viewportPadding
+        const top = spaceBelow >= measuredHeight + gap
+          ? trigger.bottom + gap
+          : Math.max(viewportPadding, trigger.top - measuredHeight - gap)
+        setPanelStyle({ position:'fixed', top, left, width, zIndex:10000, visibility:'visible' })
+      })
+    }
+    placePanel()
+    window.addEventListener('resize', placePanel)
+    window.addEventListener('scroll', placePanel, { capture:true, passive:true })
+    return () => {
+      cancelAnimationFrame(animationFrame)
+      window.removeEventListener('resize', placePanel)
+      window.removeEventListener('scroll', placePanel, { capture:true })
+    }
+  }, [open, panelWidth])
+
+  const toggle = () => {
+    if (open) {
+      close()
+      return
+    }
+    if (activeExclusiveMenuId && activeExclusiveMenuId !== id) activeExclusiveMenuCloser?.()
+    activeExclusiveMenuId = id
+    activeExclusiveMenuCloser = close
+    window.dispatchEvent(new CustomEvent(exclusiveMenuEvent, { detail:id }))
+    setOpen(true)
+  }
+
+  return { open, toggle, close, ref, panelRef, panelStyle, menuId }
+}
+
+function ProfessionalDownloadMenu({ choices, id, panelRef, style }: { choices: DownloadChoice[]; id?: string; panelRef?: React.RefObject<HTMLDivElement | null>; style?: CSSProperties }) {
+  const panel = <div className="export-menu floating-menu-layer" ref={panelRef} style={style} id={id} role="menu" aria-label="Download format" onPointerDown={(event) => event.stopPropagation()} onClick={(event) => event.stopPropagation()}>
+    <div className="export-menu-heading">
+      <span>Download file</span>
+      <small>Professional Office-ready formats</small>
+    </div>
+    <div className="export-menu-options">
+      {choices.map((choice) => {
+        const Icon = choice.icon
+        return <button
+          type="button"
+          role="menuitem"
+          key={choice.key}
+          disabled={choice.disabled}
+          onClick={(event) => {
+            event.preventDefault()
+            event.stopPropagation()
+            choice.onSelect()
+          }}
+        >
+          <span className={`export-format-icon format-${choice.key}`} aria-hidden="true">
+            {choice.loading ? <LoaderCircle size={15} className="animate-spin"/> : <Icon size={15}/>}
+          </span>
+          <span className="export-format-copy">
+            <strong>{choice.label}</strong>
+            <small>{choice.description}</small>
+          </span>
+          <span className="export-format-extension">{choice.extension}</span>
+        </button>
+      })}
+    </div>
+  </div>
+  return typeof document === 'undefined' ? panel : createPortal(panel, document.body)
 }
 
 export function ExportMenu({ filename, rows }: { filename: string; rows: Array<Record<string, string | number | boolean | null | undefined>> }) {
-  const [open, setOpen] = useState(false)
-  const { branch } = useApp()
-  const scope = branch === 'all' ? 'all-hubs':branchName(branch).toLowerCase().replace(/\s+/g,'-')
+  const menu = useExclusiveMenu()
+  const { branch, notify } = useApp()
+  const [exporting, setExporting] = useState<ExportFormat | null>(null)
+  if (branch === 'all') return null
+  const scope = branchName(branch).toLowerCase().replace(/\s+/g,'-')
   const scopedFilename = `${filename}-${scope}`
-  const formats: Array<{ format: ExportFormat; label: string; icon: typeof Download }> = [
-    { format:'excel', label:'Excel (.xlsx)', icon:FileSpreadsheet }, { format:'csv', label:'CSV (.csv)', icon:FileSpreadsheet },
-    { format:'word', label:'Word (.docx)', icon:FileText }, { format:'json', label:'JSON (.json)', icon:FileJson }, { format:'pdf', label:'Print / PDF', icon:Printer },
+  const formats: Array<{ format: ExportFormat; label: string; extension: string; description: string; icon: LucideIcon }> = [
+    { format:'pdf', label:'PDF document', extension:'.pdf', description:'Print-ready and easy to share', icon:FileText },
+    { format:'excel', label:'Excel workbook', extension:'.xlsx', description:`Microsoft 365 · ${branchName(branch)}`, icon:FileSpreadsheet },
+    { format:'word', label:'Word document', extension:'.docx', description:'Editable Microsoft 365 document', icon:FileText },
   ]
-  return <div className="export-wrap"><Button size="sm" onClick={() => setOpen((value) => !value)} aria-expanded={open}><Download size={13} />Download <ChevronDown size={12} /></Button>{open && <div className="export-menu">{formats.map((item) => { const Icon = item.icon; return <button key={item.format} onClick={() => { exportRecords(item.format, scopedFilename, rows); setOpen(false) }}><Icon size={14} /><span>{item.label}</span>{item.format === 'excel' && <small>Best for Office 365 · {branch === 'all' ? 'all hubs':branchName(branch)}</small>}</button> })}</div>}</div>
-}
-
-export function OfficeDocumentMenu({
-  kind,
-  number,
-  includePdf = true,
-  label = 'Download document',
-}: {
-  kind: 'invoice' | 'receipt' | 'quotation'
-  number: string
-  includePdf?: boolean
-  label?: string
-}) {
-  const [open, setOpen] = useState(false)
-  const [loading, setLoading] = useState<string | null>(null)
-  const { notify } = useApp()
-  const allFormats = [
-    { format: 'pdf', label: 'PDF document', icon: Printer },
-    { format: 'xlsx', label: 'Excel (.xlsx)', icon: FileSpreadsheet },
-    { format: 'docx', label: 'Word (.docx)', icon: FileText },
-    { format: 'csv', label: 'CSV (.csv)', icon: FileSpreadsheet },
-  ] as const
-  const formats = kind === 'receipt'
-    ? allFormats.slice(0, 1)
-    : includePdf
-      ? allFormats
-      : allFormats.slice(1)
-
-  const downloadDocument = async (format: typeof formats[number]['format']) => {
-    setLoading(format)
+  const runExport = async (item: (typeof formats)[number]) => {
+    if (exporting || rows.length === 0) return
+    setExporting(item.format)
     try {
-      await downloadOfficeDocument(kind, number, format)
-      setOpen(false)
+      await exportRecords(item.format, scopedFilename, rows, branch)
+      menu.close()
       notify({
-        title: `${number} downloaded`,
-        detail: `${format.toUpperCase()} document created from the protected company record.`,
+        title:`${item.label} download started`,
+        detail:`${rows.length.toLocaleString()} record${rows.length === 1 ? '' : 's'} prepared for ${branchName(branch)}.`,
+        presentation:'toast',
       })
     } catch (error) {
       notify({
-        title: 'Document could not be downloaded',
-        detail: error instanceof Error ? error.message : 'Please try again.',
-        tone: 'danger',
+        title:'Download could not start',
+        detail:error instanceof Error ? error.message : 'The file could not be prepared. Please try again.',
+        tone:'danger',
+        presentation:'toast',
       })
     } finally {
-      setLoading(null)
+      setExporting(null)
     }
   }
-
-  return (
-    <div className="export-wrap">
-      <Button size="sm" onClick={() => setOpen((value) => !value)} aria-expanded={open}>
-        <Download size={13} />{label} <ChevronDown size={12} />
-      </Button>
-      {open && (
-        <div className="export-menu">
-          {formats.map((item) => {
-            const Icon = item.icon
-            return (
-              <button
-                key={item.format}
-                disabled={loading !== null}
-                onClick={() => void downloadDocument(item.format)}
-              >
-                {loading === item.format ? <LoaderCircle size={14} className="animate-spin" /> : <Icon size={14} />}
-                <span>{item.label}</span>
-                {item.format === 'xlsx' && <small>Formatted for Microsoft Office 365</small>}
-              </button>
-            )
-          })}
-        </div>
-      )}
-    </div>
-  )
+  const choices = formats.map((item) => ({
+    key:item.format,
+    label:item.label,
+    extension:item.extension,
+    description:item.description,
+    icon:item.icon,
+    loading:exporting === item.format,
+    disabled:exporting !== null || rows.length === 0,
+    onSelect:() => { void runExport(item) },
+  }))
+  return <div className="export-wrap" ref={menu.ref}><Button size="sm" onClick={menu.toggle} disabled={rows.length === 0} title={rows.length === 0 ? 'No records are available to download' : undefined} aria-expanded={menu.open} aria-haspopup="menu" aria-controls={menu.menuId} aria-busy={exporting !== null || undefined}><Download size={13} />Download <ChevronDown size={12} /></Button>{menu.open && <ProfessionalDownloadMenu id={menu.menuId} choices={choices} panelRef={menu.panelRef} style={menu.panelStyle}/>}</div>
 }
 
 export type OfficeDocumentKind = 'invoice' | 'receipt' | 'quotation'
-export type OfficeDocumentFormat = 'pdf' | 'xlsx' | 'docx' | 'csv'
+export type OfficeDocumentFormat = 'pdf' | 'xlsx' | 'docx'
 
 export async function downloadOfficeDocument(
   kind: OfficeDocumentKind,
@@ -323,43 +607,58 @@ export function RecordActionsMenu({
   actions: RecordAction[]
   label?: string
 }) {
-  const [open, setOpen] = useState(false)
+  const menu = useExclusiveMenu(230)
   const availableActions = actions.filter((action) => !action.disabled)
+  const panel = menu.open ? (
+    <div
+      className="record-actions-menu floating-menu-layer"
+      ref={menu.panelRef}
+      style={menu.panelStyle}
+      id={menu.menuId}
+      role="menu"
+      aria-label={label}
+      onPointerDown={(event) => event.stopPropagation()}
+      onClick={(event) => event.stopPropagation()}
+    >
+      {availableActions.map((action) => {
+        const Icon = action.icon
+        return (
+          <button
+            type="button"
+            role="menuitem"
+            className={action.tone === 'danger' ? 'danger' : undefined}
+            key={action.label}
+            onClick={(event) => {
+              event.preventDefault()
+              event.stopPropagation()
+              void action.onSelect()
+              // Let the browser finish dispatching the click before a drawer or
+              // route transition unmounts this portalled menu.
+              window.setTimeout(menu.close, 0)
+            }}
+          >
+            {Icon && <Icon size={14} aria-hidden="true" />}
+            <span>{action.label}</span>
+          </button>
+        )
+      })}
+    </div>
+  ) : null
 
   return (
-    <div className="record-actions" onClick={(event) => event.stopPropagation()}>
+    <div className="record-actions" ref={menu.ref} onClick={(event) => event.stopPropagation()}>
       <button
         type="button"
         className="record-actions-trigger"
         aria-label={`${label} menu`}
-        aria-expanded={open}
-        onClick={() => setOpen((value) => !value)}
+        aria-expanded={menu.open}
+        aria-controls={menu.menuId}
+        onClick={menu.toggle}
       >
         <span>{label}</span>
         <MoreHorizontal size={15} aria-hidden="true" />
       </button>
-      {open && (
-        <div className="record-actions-menu" role="menu">
-          {availableActions.map((action) => {
-            const Icon = action.icon
-            return (
-              <button
-                type="button"
-                role="menuitem"
-                className={action.tone === 'danger' ? 'danger' : undefined}
-                key={action.label}
-                onClick={() => {
-                  setOpen(false)
-                  void action.onSelect()
-                }}
-              >
-                {Icon && <Icon size={14} aria-hidden="true" />}
-                <span>{action.label}</span>
-              </button>
-            )
-          })}
-        </div>
-      )}
+      {panel && (typeof document === 'undefined' ? panel : createPortal(panel, document.body))}
     </div>
   )
 }
@@ -371,6 +670,8 @@ export function EmptyState({
   action,
   eyebrow = 'Workspace ready',
   compact = false,
+  layout = 'stacked',
+  tone = 'default',
   className,
 }: {
   icon: ReactNode
@@ -379,14 +680,19 @@ export function EmptyState({
   action?: ReactNode
   eyebrow?: string
   compact?: boolean
+  layout?: 'stacked' | 'inline'
+  tone?: 'default' | 'pickup' | 'meetings' | 'maintenance' | 'calendar'
   className?: string
 }) {
-  return <section className={cn('empty-state', compact && 'empty-state-compact', className)} role="status" aria-label={title}>
-    <div className="empty-state-visual" aria-hidden="true"><span className="empty-state-orbit"/><span className="empty-state-icon">{icon}</span></div>
-    <span className="empty-state-eyebrow">{eyebrow}</span>
-    <h3>{title}</h3>
-    <p>{description}</p>
-    {action ? <div className="empty-state-actions">{action}</div> : null}
+  return <section className={cn('empty-state', `empty-state-${tone}`, compact && 'empty-state-compact', layout === 'inline' && 'empty-state-inline', className)} role="status" aria-label={title}>
+    <img className="empty-state-watermark" src="/brand/bigsam-logo-transparent.png" alt="" aria-hidden="true" />
+    <div className="empty-state-content">
+      <div className="empty-state-visual" aria-hidden="true"><span className="empty-state-orbit"/><span className="empty-state-icon">{icon}</span></div>
+      <span className="empty-state-eyebrow">{eyebrow}</span>
+      <h3>{title}</h3>
+      <p>{description}</p>
+      {action ? <div className="empty-state-actions">{action}</div> : null}
+    </div>
   </section>
 }
 
@@ -394,7 +700,7 @@ export function SeeAll({ to, label = 'View all' }: { to: string; label?: string 
   return <Link className="text-link" to={to}>{label}<ChevronRight size={15} /></Link>
 }
 
-export function Pagination({ page, pageSize, total, onPageChange, onPageSizeChange, noun, itemLabel }: {
+export interface PaginationProps {
   page: number
   pageSize: number
   total: number
@@ -402,33 +708,66 @@ export function Pagination({ page, pageSize, total, onPageChange, onPageSizeChan
   onPageSizeChange: (size: number) => void
   noun?: string
   itemLabel?: string
-}) {
-  if (total === 0) return null
+}
+
+export function Pagination({ page, pageSize, total, onPageChange, onPageSizeChange, noun, itemLabel }: PaginationProps) {
   const resolvedNoun = noun ?? itemLabel ?? 'records'
   const pageCount = Math.max(1, Math.ceil(total / pageSize))
-  const safePage = Math.min(page, pageCount)
+  const safePage = Math.max(1, Math.min(page, pageCount))
   const first = total === 0 ? 0 : (safePage - 1) * pageSize + 1
   const last = Math.min(safePage * pageSize, total)
   const pageNumbers = Array.from({ length:pageCount }, (_, index) => index + 1)
     .filter((value) => value === 1 || value === pageCount || Math.abs(value - safePage) <= 1)
 
+  const summary = total === 0
+    ? `Showing 0 of 0 ${resolvedNoun}`
+    : `Showing ${first}–${last} of ${total} ${resolvedNoun}`
+
   return <nav className="pagination" aria-label={`${resolvedNoun} pages`}>
-    <span className="pagination-summary">Showing {first}–{last} of {total} {resolvedNoun}</span>
+    <span className="pagination-summary">{summary}</span>
     <div className="pagination-controls">
-      <label>Rows
-        <select value={pageSize} onChange={(event) => onPageSizeChange(Number(event.target.value))} aria-label={`${resolvedNoun} per page`}>
+      <div className="pagination-page-size"><span>Rows</span>
+        <AppSelect className="pagination-select" value={pageSize} onChange={(event) => onPageSizeChange(Number(event.target.value))} aria-label={`${resolvedNoun} per page`}>
           {[5, 10, 20, 50].map((size) => <option key={size} value={size}>{size}</option>)}
-        </select>
-      </label>
-      <button type="button" onClick={() => onPageChange(Math.max(1, safePage - 1))} disabled={safePage === 1} aria-label="Previous page"><ChevronLeft size={14}/></button>
+        </AppSelect>
+      </div>
+      <button className="pagination-button" type="button" onClick={() => onPageChange(Math.max(1, safePage - 1))} disabled={safePage === 1} aria-label="Previous page"><ChevronLeft size={14}/></button>
       {pageNumbers.map((value, index) => {
         const previous = pageNumbers[index - 1]
         return <span className="pagination-number-wrap" key={value}>
           {previous && value - previous > 1 && <span className="pagination-gap">…</span>}
-          <button type="button" className={value === safePage ? 'active':''} onClick={() => onPageChange(value)} aria-current={value === safePage ? 'page':undefined}>{value}</button>
+          <button type="button" className={`pagination-button${value === safePage ? ' active':''}`} onClick={() => onPageChange(value)} aria-current={value === safePage ? 'page':undefined}>{value}</button>
         </span>
       })}
-      <button type="button" onClick={() => onPageChange(Math.min(pageCount, safePage + 1))} disabled={safePage === pageCount} aria-label="Next page"><ChevronRight size={14}/></button>
+      <button className="pagination-button" type="button" onClick={() => onPageChange(Math.min(pageCount, safePage + 1))} disabled={safePage === pageCount} aria-label="Next page"><ChevronRight size={14}/></button>
     </div>
   </nav>
+}
+
+/** Shared page-level host that keeps standalone pagination at the content bottom. */
+export function PaginationDock(props: PaginationProps) {
+  return <div className="pagination-dock surface"><Pagination {...props}/></div>
+}
+
+/**
+ * Shared full-height host for record lists. It keeps the list or empty state flexible
+ * while the common pagination control remains attached to the bottom edge.
+ */
+export function ListWorkspace({
+  children,
+  pagination,
+  className,
+  ariaLabel,
+}: {
+  children: ReactNode
+  pagination: PaginationProps
+  className?: string
+  ariaLabel?: string
+}) {
+  return (
+    <section className={cn('surface', 'data-card', 'list-workspace', className)} aria-label={ariaLabel}>
+      <div className="list-workspace-content">{children}</div>
+      <Pagination {...pagination}/>
+    </section>
+  )
 }

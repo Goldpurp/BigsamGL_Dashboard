@@ -1,8 +1,9 @@
 import { motion } from 'motion/react'
-import { ArrowRight, Eye, EyeOff, LockKeyhole, ShieldCheck, UserRoundCheck } from 'lucide-react'
+import { ArrowRight, LockKeyhole, ShieldCheck, UserRoundCheck } from 'lucide-react'
 import { useState, type FormEvent } from 'react'
 import { Navigate, useLocation, useNavigate } from 'react-router-dom'
 import { BrandArtwork, BrandMark } from '../components/BrandLogo'
+import { PasswordInput } from '../components/PasswordInput'
 import { Button } from '../components/ui'
 import { useAuth } from '../context/AuthContext'
 
@@ -12,7 +13,6 @@ export default function LoginPage() {
   const location = useLocation()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
-  const [showPassword, setShowPassword] = useState(false)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   if (user) return <Navigate to={defaultPath} replace />
@@ -22,10 +22,9 @@ export default function LoginPage() {
     setError('')
     setLoading(true)
     try {
-      const nextUser = await login(email, password)
+      await login(email, password)
       const requested = (location.state as { from?: string } | null)?.from
-      const roleHome = nextUser.role === 'SuperAdmin' ? '/overview' : nextUser.role === 'Administrator' ? '/admin' : nextUser.role === 'OperationsManager' ? '/operations/shipments' : nextUser.role === 'SalesManager' ? '/sales/invoices' : nextUser.role === 'FinanceManager' ? '/finance/transactions' : '/overview'
-      navigate(requested ?? roleHome, { replace:true })
+      navigate(requested ?? '/overview', { replace:true })
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Sign-in failed. Please try again.')
     } finally {
@@ -59,7 +58,7 @@ export default function LoginPage() {
           <label className="field-label" htmlFor="login-email">Work email</label>
           <input id="login-email" className="field-input auth-input" type="email" value={email} onChange={(event) => setEmail(event.target.value)} autoComplete="username" spellCheck={false} />
           <label className="field-label mt-4" htmlFor="login-password">Password</label>
-          <div className="password-field"><input id="login-password" className="field-input auth-input" type={showPassword ? 'text' : 'password'} value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="current-password" /><button type="button" onClick={() => setShowPassword((value) => !value)} aria-label={showPassword ? 'Hide password' : 'Show password'}>{showPassword ? <EyeOff size={16} /> : <Eye size={16} />}</button></div>
+          <PasswordInput id="login-password" className="field-input auth-input" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="current-password" visibilityLabel="sign-in password" />
           {error && <div className="auth-error" role="alert">{error}</div>}
           <Button type="submit" variant="primary" className="mt-5 w-full" loading={loading}>Sign in <ArrowRight size={15} /></Button>
         </form>

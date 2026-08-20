@@ -1,3 +1,4 @@
+import { AppSelect } from '../components/AppSelect'
 import {
   CheckCircle2,
   CircleAlert,
@@ -7,29 +8,33 @@ import {
   FilePlus2,
   LockKeyhole,
   Plus,
-  Printer,
   ReceiptText,
   Search,
   ShieldCheck,
   Ship,
   Trash2,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
-import { Link, useNavigate, useSearchParams } from "react-router-dom";
-import { BrandArtwork } from "../components/BrandLogo";
+import { type RefObject, useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
+import { createRoot } from "react-dom/client";
+import { Link, MemoryRouter, useNavigate, useSearchParams } from "react-router-dom";
+import { DocumentCompanyHeader } from "../components/DocumentCompanyHeader";
+import { createUuid } from "../lib/uuid";
+import { addressWithOptionalCity } from "../lib/shipment-destination";
 import {
   Button,
   Card,
+  ConfirmDialog,
   Drawer,
   EmptyState,
   ExportMenu,
   FilterBar,
-  OfficeDocumentMenu,
   PageHeader,
   Pagination,
+  PdfDownloadButton,
   RecordActionsMenu,
   StatusPill,
-  downloadOfficeDocument,
+  WorkspaceSpotlight,
 } from "../components/ui";
 import { useApp } from "../context/AppContext";
 import { useAuth } from "../context/AuthContext";
@@ -42,7 +47,16 @@ import {
   companyPaymentAccounts,
 } from "../lib/company";
 import { money } from "../lib/format";
-import { printNamedDocument } from "../lib/print";
+import {
+  buildInvoiceFreightModeIndex,
+  freightModeFilterOptions,
+  matchesFreightMode,
+  type FreightModeFilter,
+} from "../lib/freight-mode";
+import { linkedInvoiceEditorPath } from "../lib/invoice-editor";
+import { downloadRenderedDocumentPdf } from "../lib/rendered-document-pdf";
+import { newestSalesFirst } from "../lib/sales-history";
+import { seaShipmentChargeUnit } from "../lib/shipment-pricing";
 import type {
   Customer,
   CustomerShipment,
@@ -83,13 +97,21 @@ function fallbackLines(invoice: Invoice, shipment?: CustomerShipment): InvoiceLi
           quantity: 1,
           unit: shipment?.pricingMethod === "Weight"
             ? "kg"
-            : shipment?.pricingMethod === "Box sizes and items"
-              ? "box / item"
-              : "shipment",
+            : seaShipmentChargeUnit(shipment),
           unitPrice: invoice.amount,
+          discountAmount: 0,
           vatRate: 0,
         },
       ];
+}
+
+function shipmentLifecycleLabel(shipment?: CustomerShipment) {
+  if (!shipment) return ''
+  if (shipment.status === 'On the way') return 'Shipped · On the move'
+  if (shipment.status === 'Arrived') return 'Shipped · Arrived'
+  if (shipment.status === 'Delivered') return 'Delivered'
+  if (shipment.status === 'Cancelled') return 'Cancelled'
+  return 'At warehouse'
 }
 
 function InvoiceSheet({
@@ -98,12 +120,14 @@ function InvoiceSheet({
   shipment,
   receipts,
   canManagePayments,
+  documentRef,
 }: {
   invoice: Invoice;
   customer?: Customer;
   shipment?: CustomerShipment;
   receipts: Receipt[];
   canManagePayments: boolean;
+  documentRef?: RefObject<HTMLElement | null>;
 }) {
   const lines = fallbackLines(invoice, shipment);
   const usedPhysicalLineIds = new Set<string>();
@@ -141,8 +165,10 @@ function InvoiceSheet({
           volumetricWeightKg: entry.volumetricWeightKg,
           chargeableWeightKg: entry.chargeableWeightKg,
           rate: invoiceLine?.unitPrice ?? 0,
+          discountAmount: invoiceLine?.discountAmount ?? entry.discountAmount ?? 0,
           amount: invoiceLine
-            ? invoiceLine.quantity * invoiceLine.unitPrice *
+            ? Math.max(0,invoiceLine.quantity * invoiceLine.unitPrice -
+              (invoiceLine.discountAmount ?? 0)) *
               (1 + invoiceLine.vatRate / 100)
             : 0,
         };
@@ -171,10 +197,12 @@ function InvoiceSheet({
             volumetricWeightKg: undefined,
             chargeableWeightKg: undefined,
             rate: entry.amount,
+            discountAmount: invoiceLine?.discountAmount ?? entry.discountAmount ?? 0,
             amount: invoiceLine
-              ? invoiceLine.quantity * invoiceLine.unitPrice *
+              ? Math.max(0,invoiceLine.quantity * invoiceLine.unitPrice -
+                (invoiceLine.discountAmount ?? 0)) *
                 (1 + invoiceLine.vatRate / 100)
-              : entry.quantity * entry.amount,
+              : Math.max(0,entry.quantity * entry.amount - (entry.discountAmount ?? 0)),
           };
         })
       : [];
@@ -187,15 +215,26 @@ function InvoiceSheet({
   );
   const additionalChargesTotal = additionalChargeLines.reduce(
     (sum, line) =>
-      sum + line.quantity * line.unitPrice * (1 + line.vatRate / 100),
+      sum + Math.max(0,line.quantity * line.unitPrice - (line.discountAmount ?? 0)) *
+        (1 + line.vatRate / 100),
     0,
   );
-  const subtotal = lines.reduce(
+  const grossSubtotal = lines.reduce(
     (sum, line) => sum + line.quantity * line.unitPrice,
     0,
   );
+  const itemDiscountAmount = lines.reduce(
+    (sum,line) => sum + Math.min(
+      line.quantity * line.unitPrice,
+      Math.max(0,line.discountAmount ?? 0),
+    ),
+    0,
+  );
+  const subtotal = grossSubtotal - itemDiscountAmount;
   const vat = lines.reduce(
-    (sum, line) => sum + (line.quantity * line.unitPrice * line.vatRate) / 100,
+    (sum, line) => sum +
+      (Math.max(0,line.quantity * line.unitPrice - (line.discountAmount ?? 0)) *
+        line.vatRate) / 100,
     0,
   );
   const discountAmount = Math.max(
@@ -208,99 +247,98 @@ function InvoiceSheet({
   );
   const isCredit = invoice.invoiceType === "Credit note";
   const shipmentQuantity = invoice.shipmentQuantity ?? shipment?.pieces;
-  const costWeightKg = invoice.costWeightKg ?? shipment?.chargeableWeightKg;
+  const actualWeightKg = invoice.actualWeightKg ?? shipment?.actualWeightKg;
   const shipmentContents = invoice.shipmentContents ?? shipment?.contents;
   const destinationCity = shipment?.city ?? invoice.destinationCity;
-  const deliveryAddress = invoice.deliveryAddress ?? shipment?.deliveryAddress;
+  const deliveryAddress = addressWithOptionalCity(
+    invoice.deliveryAddress ?? shipment?.deliveryAddress ?? "",
+    shipment?.deliveryCity,
+  );
 
   return (
     <div className="invoice-preview-shell">
-      <article className="invoice-print-area">
-        <header className="invoice-document-head invoice-reference-company-head">
-          <BrandArtwork className="invoice-document-logo" />
-          <div className="receipt-reference-company">
-            <strong>{companyDocumentInfo.legalName.toUpperCase()}</strong>
-            <p><b>Manchester Address:</b> {companyDocumentInfo.manchesterAddress}</p>
-            <p><b>Lagos Address:</b> {companyDocumentInfo.lagosAddress}</p>
-            <p><b>Manchester Tel:</b> {companyDocumentInfo.manchesterPhone} <b>Lagos Tel:</b> {companyDocumentInfo.lagosPhone}</p>
-            <p><b>Email:</b> {companyDocumentInfo.email} <b>Website:</b> {companyDocumentInfo.website}</p>
-            <p><b>{companyDocumentInfo.companyNumber}</b> · <b>{companyDocumentInfo.vatNumber}</b></p>
-          </div>
-        </header>
+      <article className="invoice-print-area" ref={documentRef}>
+        <DocumentCompanyHeader />
 
         <div className="invoice-reference-title">
           <div>
             <span>{isCredit ? "CREDIT NOTE" : "TAX INVOICE"}</span>
             <strong>{invoice.id}</strong>
           </div>
-          <small>{invoice.paymentStatus}</small>
+          <div className="invoice-reference-statuses">
+            <small>Payment · {invoice.paymentStatus}</small>
+            {shipment ? <small>Shipment · {shipmentLifecycleLabel(shipment)}</small> : null}
+          </div>
         </div>
 
-        <section className="invoice-parties">
-          <div className="invoice-party-card">
-            <span>BILL TO</span>
-            <strong>{invoice.customer}</strong>
-            {(invoice.customerPhone || customer?.phone) && (
-              <p>{invoice.customerPhone || customer?.phone}</p>
-            )}
-          </div>
-          <div className="invoice-meta-card">
-            <div>
-              <span>Issued at</span>
-              <strong>{invoice.issued}</strong>
-            </div>
-            <div>
-              <span>Payment</span>
-              <strong>{invoice.paymentStatus}</strong>
-            </div>
-            <div>
-              <span>Due date</span>
-              <strong>{invoice.due}</strong>
-            </div>
-            <div>
-              <span>Service</span>
-              <strong>{shipment?.service || "Shipment service"}</strong>
-            </div>
-            {invoice.referredByName && (
-              <div className="invoice-meta-wide">
-                <span>Referral</span>
-                <strong>
-                  {invoice.referredByName} · {invoice.loyaltyPointsAwarded ?? 0}{" "}
-                  loyalty points
-                </strong>
+        <section className="invoice-overview" aria-label="Invoice overview">
+          <div className="invoice-overview-primary">
+            <div className="invoice-party-card">
+              <span>BILL TO</span>
+              <strong>{invoice.customer}</strong>
+              <div className="invoice-party-contact">
+                {(invoice.customerPhone || customer?.phone) && (
+                  <p>{invoice.customerPhone || customer?.phone}</p>
+                )}
+                {(invoice.customerEmail || customer?.email) && (
+                  <p>{invoice.customerEmail || customer?.email}</p>
+                )}
               </div>
-            )}
+            </div>
+            <div className="invoice-meta-card">
+              <div>
+                <span>Issued</span>
+                <strong>{invoice.issued}</strong>
+              </div>
+              <div>
+                <span>Due</span>
+                <strong>{invoice.due}</strong>
+              </div>
+              <div>
+                <span>Service</span>
+                <strong>{shipment?.service || "Shipment service"}</strong>
+              </div>
+              {invoice.referredByName && (
+                <div className="invoice-meta-wide">
+                  <span>Referral</span>
+                  <strong>
+                    {invoice.referredByName} · {invoice.loyaltyPointsAwarded ?? 0}{" "}
+                    loyalty points
+                  </strong>
+                </div>
+              )}
+            </div>
           </div>
-        </section>
 
-        {!isCredit && (
-          <section className="invoice-shipment-facts">
-            <div>
-              <span>Quantity</span>
-              <strong>{shipmentQuantity ?? lines[0]?.quantity ?? "—"}</strong>
+          {!isCredit && (
+            <div className="invoice-shipment-facts">
+              <div className="invoice-shipment-fact-quantity">
+                <span>Quantity</span>
+                <strong>{shipmentQuantity ?? lines[0]?.quantity ?? "—"}</strong>
+              </div>
+              <div className="invoice-shipment-fact-weight">
+                <span>Actual kg</span>
+                <strong>{actualWeightKg != null ? actualWeightKg.toFixed(3) : "—"}</strong>
+              </div>
+              <div className="invoice-shipment-fact-city">
+                <span>Destination state / country</span>
+                <strong>{destinationCity || "—"}</strong>
+              </div>
+              <div className="invoice-shipment-fact-address">
+                <span>Final delivery address</span>
+                <strong>{deliveryAddress || "Hub pickup"}</strong>
+              </div>
+              <div className="invoice-shipment-fact-payment">
+                <span>Payment method</span>
+                <strong>{invoice.paymentMethod}</strong>
+              </div>
+              <div className="invoice-shipment-fact-contents">
+                <span>Contents</span>
+                <strong>{shipmentContents || "Not separately supplied"}</strong>
+              </div>
             </div>
-            <div>
-              <span>Cost kg</span>
-              <strong>{costWeightKg ? costWeightKg.toFixed(3) : "—"}</strong>
-            </div>
-            <div>
-              <span>City</span>
-              <strong>{destinationCity || "—"}</strong>
-            </div>
-            <div>
-              <span>Delivery address</span>
-              <strong>{deliveryAddress || "Hub pickup"}</strong>
-            </div>
-            <div className="invoice-shipment-facts-wide">
-              <span>Payment method</span>
-              <strong>{invoice.paymentMethod}</strong>
-            </div>
-            <div className="invoice-shipment-facts-full">
-              <span>Contents</span>
-              <strong>{shipmentContents || "Not separately supplied"}</strong>
-            </div>
-          </section>
-        )}
+          )}
+        </section>
 
         {(physicalEntries.length > 0 || additionalChargeLines.length > 0) && (
           <section className="invoice-entry-breakdown">
@@ -332,43 +370,48 @@ function InvoiceSheet({
                       </>
                     )}
                     <th>Rate</th>
-                    <th>Amount</th>
+                    <th>Discount</th>
+                    <th>After discount</th>
                   </tr>
                 </thead>
                 <tbody>
                   {physicalEntries.map((entry) => (
                     <tr key={entry.id}>
-                      <td>{entry.description}</td>
-                      {shipment?.service === "Sea freight" && <td>{entry.size}</td>}
-                      <td>{entry.quantity}</td>
+                      <td data-label="Entry">{entry.description}</td>
+                      {shipment?.service === "Sea freight" && <td data-label="Size / item">{entry.size}</td>}
+                      <td data-label="Quantity">{entry.quantity}</td>
                       {shipment?.service === "Air freight" && (
                         <>
-                          <td>{entry.actualWeightKg ?? "—"}</td>
-                          <td>{entry.volumetricWeightKg ?? "—"}</td>
-                          <td>{entry.chargeableWeightKg ?? "—"}</td>
+                          <td data-label="Actual kg">{entry.actualWeightKg ?? "—"}</td>
+                          <td data-label="Volumetric kg">{entry.volumetricWeightKg ?? "—"}</td>
+                          <td data-label="Charged kg">{entry.chargeableWeightKg ?? "—"}</td>
                         </>
                       )}
-                      <td>{money(entry.rate, invoice.currency)}</td>
-                      <td>{money(entry.amount, invoice.currency)}</td>
+                      <td data-label="Rate">{money(entry.rate, invoice.currency)}</td>
+                      <td data-label="Discount">{money(entry.discountAmount, invoice.currency)}</td>
+                      <td data-label="After discount">{money(entry.amount, invoice.currency)}</td>
                     </tr>
                   ))}
                   {additionalChargeLines.map((line) => {
-                    const lineTotal =
-                      line.quantity * line.unitPrice * (1 + line.vatRate / 100);
+                    const lineTotal = Math.max(
+                      0,
+                      line.quantity * line.unitPrice - (line.discountAmount ?? 0),
+                    ) * (1 + line.vatRate / 100);
                     return (
                       <tr className="invoice-charge-row" key={line.id}>
-                        <td>{line.description}</td>
-                        {shipment?.service === "Sea freight" && <td>{line.unit}</td>}
-                        <td>{line.quantity}</td>
+                        <td data-label="Entry">{line.description}</td>
+                        {shipment?.service === "Sea freight" && <td data-label="Size / item">{line.unit}</td>}
+                        <td data-label="Quantity">{line.quantity}</td>
                         {shipment?.service === "Air freight" && (
                           <>
-                            <td>—</td>
-                            <td>—</td>
-                            <td>—</td>
+                            <td data-label="Actual kg">—</td>
+                            <td data-label="Volumetric kg">—</td>
+                            <td data-label="Charged kg">—</td>
                           </>
                         )}
-                        <td>{money(line.unitPrice, invoice.currency)}</td>
-                        <td>{money(lineTotal, invoice.currency)}</td>
+                        <td data-label="Rate">{money(line.unitPrice, invoice.currency)}</td>
+                        <td data-label="Discount">{money(line.discountAmount ?? 0, invoice.currency)}</td>
+                        <td data-label="After discount">{money(lineTotal, invoice.currency)}</td>
                       </tr>
                     );
                   })}
@@ -390,8 +433,10 @@ function InvoiceSheet({
             {!isCredit && (
               <div className="invoice-financial-breakdown" aria-label="Invoice calculation">
                 <div><span>{shipment?.service === "Sea freight" ? "Boxes and items" : "Shipment"}</span><strong>{money(shipmentEntriesTotal, invoice.currency)}</strong></div>
-                {shipment?.service !== "Sea freight" && additionalChargesTotal > 0 && <div><span>Additional charges</span><strong>{money(additionalChargesTotal, invoice.currency)}</strong></div>}
-                {discountAmount > 0 && <div className="discount"><span>Discount</span><strong>−{money(discountAmount, invoice.currency)}</strong></div>}
+                {additionalChargesTotal > 0 && <div><span>Additional charges</span><strong>{money(additionalChargesTotal, invoice.currency)}</strong></div>}
+                <div><span>Rows before discounts</span><strong>{money(grossSubtotal, invoice.currency)}</strong></div>
+                {itemDiscountAmount > 0 && <div className="discount"><span>Item discounts</span><strong>−{money(itemDiscountAmount, invoice.currency)}</strong></div>}
+                {discountAmount > 0 && <div className="discount"><span>Final discount</span><strong>−{money(discountAmount, invoice.currency)}</strong></div>}
                 {vat > 0 && <div><span>VAT included</span><strong>{money(vat, invoice.currency)}</strong></div>}
               </div>
             )}
@@ -526,12 +571,58 @@ function InvoiceSheet({
           <p>
             Services are subject to current BiGSAM terms and applicable carrier
             conditions. This document keeps a unique number and a recorded
-            change history.
+            activity log.
           </p>
         </footer>
       </article>
     </div>
   );
+}
+
+export async function downloadInvoiceSheetPdf({
+  invoice,
+  customer,
+  shipment,
+  receipts,
+  canManagePayments,
+}: {
+  invoice: Invoice;
+  customer?: Customer;
+  shipment?: CustomerShipment;
+  receipts: Receipt[];
+  canManagePayments: boolean;
+}) {
+  const host = document.createElement("div");
+  host.setAttribute("aria-hidden", "true");
+  Object.assign(host.style, {
+    position: "fixed",
+    left: "-10000px",
+    top: "0",
+    width: "760px",
+    visibility: "hidden",
+    pointerEvents: "none",
+  });
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  try {
+    flushSync(() => root.render(
+      <MemoryRouter>
+        <InvoiceSheet
+          invoice={invoice}
+          customer={customer}
+          shipment={shipment}
+          receipts={receipts}
+          canManagePayments={canManagePayments}
+        />
+      </MemoryRouter>,
+    ));
+    const source = host.querySelector<HTMLElement>(".invoice-print-area");
+    if (!source) throw new Error("The invoice print template could not be prepared.");
+    await downloadRenderedDocumentPdf(source, `${invoice.id}.pdf`);
+  } finally {
+    root.unmount();
+    host.remove();
+  }
 }
 
 function InvoiceDetails({
@@ -546,6 +637,9 @@ function InvoiceDetails({
   canEdit: boolean;
 }) {
   const { manifests, customers, customerShipments, receipts } = useOperations();
+  const { notify } = useApp();
+  const documentRef = useRef<HTMLElement>(null);
+  const [pdfDownloading, setPdfDownloading] = useState(false);
   if (!invoice) return null;
   const manifest = manifests.find((item) =>
     item.lineItems.some((line) => line.invoiceNumber === invoice.id),
@@ -555,6 +649,35 @@ function InvoiceDetails({
   const invoiceReceipts = receipts
     .filter((item) => item.invoiceId === invoice.id)
     .sort((left, right) => left.issuedAt.localeCompare(right.issuedAt));
+  const downloadPdf = async () => {
+    if (pdfDownloading) return;
+    if (!documentRef.current) {
+      notify({
+        title: "Invoice PDF is not ready",
+        detail: "Wait for the invoice preview to finish loading, then try again.",
+        tone: "danger",
+      });
+      return;
+    }
+
+    setPdfDownloading(true);
+    try {
+      await downloadRenderedDocumentPdf(documentRef.current, `${invoice.id}.pdf`);
+      notify({
+        title: `${invoice.id} downloaded`,
+        detail: "The invoice PDF is ready in your Downloads folder.",
+        presentation: "toast",
+      });
+    } catch (error) {
+      notify({
+        title: "Invoice PDF could not be downloaded",
+        detail: error instanceof Error ? error.message : "Please try again.",
+        tone: "danger",
+      });
+    } finally {
+      setPdfDownloading(false);
+    }
+  };
   return (
     <Drawer
       open
@@ -571,19 +694,10 @@ function InvoiceDetails({
               Edit invoice
             </Button>
           )}
-          <Button onClick={() => printNamedDocument(
-            `${invoice.id} - ${invoice.customer} - BiGSAM ${invoice.invoiceType}`,
-            '.invoice-print-area',
-          )}>
-            <Printer size={15} />
-            Print / save PDF
-          </Button>
           {invoice.invoiceType === "Sales invoice" && (
-            <OfficeDocumentMenu
-              kind="invoice"
-              number={invoice.id}
-              includePdf={false}
-              label="Office formats"
+            <PdfDownloadButton
+              loading={pdfDownloading}
+              onClick={() => void downloadPdf()}
             />
           )}
           {invoice.invoiceType === "Sales invoice" && (
@@ -608,6 +722,7 @@ function InvoiceDetails({
         shipment={shipment}
         receipts={invoiceReceipts}
         canManagePayments={canEdit}
+        documentRef={documentRef}
       />
     </Drawer>
   );
@@ -620,11 +735,12 @@ function newLine(
   vatRate = 0,
 ): InvoiceLineItem {
   return {
-    id: crypto.randomUUID(),
+    id: createUuid(),
     description,
     quantity: 1,
     unit,
     unitPrice,
+    discountAmount: 0,
     vatRate,
   };
 }
@@ -650,7 +766,7 @@ function EditInvoiceDrawer({
     invoice ? fallbackLines(invoice, linkedShipment).map((item) => ({ ...item })) : [],
   );
   const [reason, setReason] = useState("");
-  const [checked, setChecked] = useState(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
   if (!invoice) return null;
   const hasRecordedPayment =
     receipts.some((item) => item.invoiceId === invoice.id) ||
@@ -658,15 +774,24 @@ function EditInvoiceDrawer({
     ["Paid", "Part paid", "Credit part used", "Credit used"].includes(
       invoice.paymentStatus,
     );
-  const subtotal = lines.reduce(
+  const grossSubtotal = lines.reduce(
     (sum, line) => sum + line.quantity * line.unitPrice,
     0,
   );
-  const vat = lines.reduce(
-    (sum, line) => sum + (line.quantity * line.unitPrice * line.vatRate) / 100,
+  const itemDiscountAmount = lines.reduce(
+    (sum,line) => sum + Math.max(0,line.discountAmount ?? 0),
     0,
   );
-  const total = Number((subtotal + vat).toFixed(2));
+  const subtotal = Math.max(0,grossSubtotal-itemDiscountAmount);
+  const vat = lines.reduce(
+    (sum,line) => sum +
+      (Math.max(0,line.quantity*line.unitPrice-(line.discountAmount??0))*line.vatRate)/100,
+    0,
+  );
+  const total = Number(Math.max(
+    0,
+    subtotal + vat - (invoice.discountAmount ?? 0),
+  ).toFixed(2));
   const validLines =
     lines.length > 0 &&
     lines.every(
@@ -675,6 +800,8 @@ function EditInvoiceDrawer({
         line.quantity > 0 &&
         line.unit.trim() &&
         line.unitPrice > 0 &&
+        (line.discountAmount ?? 0) >= 0 &&
+        (line.discountAmount ?? 0) <= line.quantity * line.unitPrice &&
         line.vatRate >= 0,
     );
   const valid = Boolean(
@@ -683,8 +810,7 @@ function EditInvoiceDrawer({
       due.trim() &&
       validLines &&
       total > 0 &&
-      reason.trim().length >= 8 &&
-      checked,
+      reason.trim().length >= 8,
   );
   const updateLine = (id: string, patch: Partial<InvoiceLineItem>) =>
     setLines((items) =>
@@ -715,16 +841,18 @@ function EditInvoiceDrawer({
       },
       user?.fullName ?? "Sales staff",
     );
+    setConfirmOpen(false);
     notify({
       title: ok ? "Invoice updated" : "Invoice was not updated",
       detail: ok
-        ? `${invoice.id} was checked, saved and added to change history.`
+        ? `${invoice.id} was checked, saved and added to the activity log.`
         : "The totals, payment protection or required checks did not pass.",
       tone: ok ? "success" : "warning",
     });
     if (ok) onClose();
   };
   return (
+    <>
     <Drawer
       open
       onClose={onClose}
@@ -734,9 +862,9 @@ function EditInvoiceDrawer({
       footer={
         <>
           <Button onClick={onClose}>Cancel</Button>
-          <Button variant="primary" disabled={!valid} onClick={save}>
+          <Button variant="primary" disabled={!valid} onClick={() => setConfirmOpen(true)}>
             <CheckCircle2 size={15} />
-            Save checked changes
+            Review changes
           </Button>
         </>
       }
@@ -919,7 +1047,7 @@ function EditInvoiceDrawer({
                 >
                   VAT
                 </label>
-                <select
+                <AppSelect
                   id={`edit-line-vat-${line.id}`}
                   className="field-select"
                   disabled={hasRecordedPayment}
@@ -933,7 +1061,30 @@ function EditInvoiceDrawer({
                   <option value="7.5">7.5%</option>
                   <option value="13">13%</option>
                   <option value="20">20%</option>
-                </select>
+                </AppSelect>
+              </div>
+              <div>
+                <label
+                  className="field-label"
+                  htmlFor={`edit-line-discount-${line.id}`}
+                >
+                  Discount
+                </label>
+                <input
+                  id={`edit-line-discount-${line.id}`}
+                  className="field-input"
+                  type="number"
+                  min="0"
+                  max={line.quantity * line.unitPrice}
+                  step="0.01"
+                  readOnly={hasRecordedPayment}
+                  value={line.discountAmount ?? 0}
+                  onChange={(event) =>
+                    updateLine(line.id, {
+                      discountAmount: Number(event.target.value),
+                    })
+                  }
+                />
               </div>
               <Button
                 size="icon"
@@ -953,6 +1104,14 @@ function EditInvoiceDrawer({
         </div>
         <div className="invoice-builder-total">
           <div>
+            <span>Rows before discounts</span>
+            <strong>{money(grossSubtotal, invoice.currency)}</strong>
+          </div>
+          <div>
+            <span>Item discounts</span>
+            <strong>−{money(itemDiscountAmount, invoice.currency)}</strong>
+          </div>
+          <div>
             <span>Subtotal</span>
             <strong>{money(subtotal, invoice.currency)}</strong>
           </div>
@@ -960,6 +1119,10 @@ function EditInvoiceDrawer({
             <span>VAT</span>
             <strong>{money(vat, invoice.currency)}</strong>
           </div>
+          {(invoice.discountAmount ?? 0) > 0 && <div>
+            <span>Final discount</span>
+            <strong>−{money(invoice.discountAmount ?? 0, invoice.currency)}</strong>
+          </div>}
           <div>
             <span>Invoice total</span>
             <strong>{money(total, invoice.currency)}</strong>
@@ -974,20 +1137,9 @@ function EditInvoiceDrawer({
             className="field-textarea"
             value={reason}
             onChange={(event) => setReason(event.target.value)}
-            placeholder="Explain what was corrected for the change history."
+            placeholder="Explain what was corrected for the activity log."
           />
         </div>
-        <label className="invoice-edit-check">
-          <input
-            type="checkbox"
-            checked={checked}
-            onChange={(event) => setChecked(event.target.checked)}
-          />
-          <span>
-            I checked the customer, item details, total and payment record
-            before saving.
-          </span>
-        </label>
         <div className="issue-caution mt-4">
           <ShieldCheck size={16} />
           <p>
@@ -998,6 +1150,17 @@ function EditInvoiceDrawer({
         </div>
       </div>
     </Drawer>
+    <ConfirmDialog
+      open={confirmOpen}
+      onClose={() => setConfirmOpen(false)}
+      onConfirm={save}
+      title={`Save changes to ${invoice.id}?`}
+      description="This protected financial correction updates the invoice and records the staff member, time and reason in its audit history."
+      impact={`${invoice.id} · ${invoice.customer} · due ${due} · ${money(hasRecordedPayment ? invoice.amount : total, invoice.currency)} · ${reason.trim()}`}
+      phrase="UPDATE"
+      confirmLabel="Save invoice changes"
+    />
+    </>
   );
 }
 
@@ -1147,7 +1310,7 @@ function CreditNoteDrawer({
             <label className="field-label" htmlFor="credit-customer">
               Customer <span className="field-required">*</span>
             </label>
-            <select
+            <AppSelect
               id="credit-customer"
               className="field-select"
               value={customerId}
@@ -1158,10 +1321,10 @@ function CreditNoteDrawer({
               <option value="">Choose a saved customer</option>
               {customers.map((item) => (
                 <option key={item.id} value={item.id}>
-                  {item.name} · {item.company} · {item.id}
+                  {item.name} · {item.clientNumber || item.phone || item.branch}
                 </option>
               ))}
-            </select>
+            </AppSelect>
           </div>
           <div>
             <label className="field-label" htmlFor="credit-note-number">
@@ -1221,7 +1384,7 @@ function CreditNoteDrawer({
 }
 
 export default function SalesInvoicesPage() {
-  const { invoices, manifests } = useOperations();
+  const { invoices, manifests, customerShipments, customers, receipts } = useOperations();
   const { branch, notify } = useApp();
   const { hasPermission } = useAuth();
   const navigate = useNavigate();
@@ -1230,11 +1393,16 @@ export default function SalesInvoicesPage() {
   const [payment, setPayment] = useState("All");
   const [type, setType] = useState("All");
   const [currency, setCurrency] = useState("All");
+  const [freightMode, setFreightMode] = useState<FreightModeFilter>("All");
   const [editOpen, setEditOpen] = useState(false);
   const [creditOpen, setCreditOpen] = useState(false);
   const lockedCurrency = branch === "all" ? null : branchCurrencies[branch];
   const currencyOptions = useMemo(() => lockedCurrency ? [lockedCurrency] : ["All", "GBP", "NGN", "CNY"], [lockedCurrency]);
   const activeCurrency = lockedCurrency ?? currency;
+  const invoiceFreightModes = useMemo(
+    () => buildInvoiceFreightModeIndex(customerShipments),
+    [customerShipments],
+  );
 
   useEffect(() => {
     if (lockedCurrency) setCurrency(lockedCurrency);
@@ -1243,27 +1411,29 @@ export default function SalesInvoicesPage() {
 
   const visible = useMemo(
     () =>
-      invoices.filter(
+      newestSalesFirst(invoices.filter(
         (item) =>
           `${item.id} ${item.customer} ${item.customerContactName ?? ""} ${item.customerPhone ?? ""} ${item.customerEmail ?? ""}`
             .toLowerCase()
             .includes(query.toLowerCase()) &&
           (payment === "All" || item.paymentStatus === payment) &&
           (type === "All" || item.invoiceType === type) &&
-          (activeCurrency === "All" || item.currency === activeCurrency),
-      ),
-    [activeCurrency, invoices, payment, query, type],
+          (activeCurrency === "All" || item.currency === activeCurrency) &&
+          matchesFreightMode(invoiceFreightModes.get(item.id), freightMode),
+      ), (item) => item.createdAt),
+    [activeCurrency, freightMode, invoiceFreightModes, invoices, payment, query, type],
   );
   const pages = usePagination(
     visible,
     10,
-    `${query}-${payment}-${type}-${activeCurrency}`,
+    `${query}-${payment}-${type}-${activeCurrency}-${freightMode}`,
   );
   const selected =
     invoices.find((item) => item.id === searchParams.get("invoice")) ?? null;
   const rows = visible.map((item) => ({
     Invoice: item.id,
     Client: item.customer,
+    Transport: invoiceFreightModes.get(item.id) ?? "",
     Type: item.invoiceType,
     Branch: item.issuerBranch,
     Issued: item.issued,
@@ -1274,6 +1444,8 @@ export default function SalesInvoicesPage() {
     CreditNotes: item.creditNoteIds?.join("; ") ?? "",
     Currency: item.currency,
     Payment: item.paymentStatus,
+    ShipmentStatus: shipmentLifecycleLabel(customerShipments.find((shipment) =>
+      shipment.id === item.id || shipment.invoiceNumber === item.id)),
     Shipment:
       manifests.find((manifest) =>
         manifest.lineItems.some((line) => line.invoiceNumber === item.id),
@@ -1282,8 +1454,18 @@ export default function SalesInvoicesPage() {
   }));
   const downloadInvoice = async (item: Invoice) => {
     try {
-      await downloadOfficeDocument("invoice", item.id, "pdf");
-      notify({ title: `${item.id} downloaded`, detail: "The invoice PDF is ready.", tone: "success" });
+      await downloadInvoiceSheetPdf({
+        invoice:item,
+        customer:customers.find((customer) => customer.id === item.customerId),
+        shipment:customerShipments.find((shipment) =>
+          shipment.id === item.id || shipment.invoiceNumber === item.id,
+        ),
+        receipts:receipts
+          .filter((receipt) => receipt.invoiceId === item.id)
+          .sort((left, right) => left.issuedAt.localeCompare(right.issuedAt)),
+        canManagePayments:hasPermission("sales:manage"),
+      });
+      notify({ title: `${item.id} downloaded`, detail: "The invoice PDF is ready.", tone: "success", presentation:"toast" });
     } catch (error) {
       notify({
         title: "Invoice could not be downloaded",
@@ -1291,6 +1473,18 @@ export default function SalesInvoicesPage() {
         tone: "danger",
       });
     }
+  };
+  const openInvoiceEditor = (item: Invoice) => {
+    const linkedShipment = customerShipments.find((shipment) =>
+      shipment.id === item.id || shipment.invoiceNumber === item.id,
+    );
+    if (item.invoiceType === "Sales invoice" && linkedShipment) {
+      setEditOpen(false);
+      navigate(linkedInvoiceEditorPath(item.id, linkedShipment.id));
+      return;
+    }
+    setSearchParams({ invoice:item.id });
+    setEditOpen(true);
   };
 
   return (
@@ -1317,23 +1511,13 @@ export default function SalesInvoicesPage() {
           </>
         }
       />
-      <section className="sales-invoice-hero">
-        <div className="sales-invoice-hero-icon">
-          <ReceiptText size={25} />
-        </div>
-        <div className="sales-invoice-hero-copy">
-          <span>Invoice control</span>
-          <h3>Every shipment has one protected invoice.</h3>
-          <p>
-            Review sales invoices, check balances, open linked manifests and issue
-            credit notes without asking staff to enter the same shipment twice.
-          </p>
-        </div>
-        <div className="sales-invoice-hero-chips">
-          <span>Auto-created from shipments</span>
-          <span>Credit notes only, no refunds</span>
-        </div>
-      </section>
+      <WorkspaceSpotlight
+        icon={<ReceiptText size={28} />}
+        eyebrow="Invoice control"
+        title="Every shipment has one protected invoice."
+        description="Review sales invoices, check balances, open linked manifests and issue credit notes without asking staff to enter the same shipment twice."
+        badges={["Auto-created from shipments", "Credit notes only, no refunds"]}
+      />
       <div className="invoice-number-rule sales-invoice-rule">
         <ReceiptText size={17} />
         <div>
@@ -1413,6 +1597,7 @@ export default function SalesInvoicesPage() {
         onSearchChange={setQuery}
         searchPlaceholder="Search invoice, client, phone or customer number…"
         selects={[
+          { label: "Transport", value: freightMode, onChange: (value) => setFreightMode(value as FreightModeFilter), options: freightModeFilterOptions },
           { label: "Document", value: type, onChange: setType, options: ["All", "Sales invoice", "Credit note"] },
           { label: "Payment", value: payment, onChange: setPayment, options: ["All", "Unpaid", "Part paid", "Paid", "Overdue", "Credit available", "Credit part used", "Credit used"] },
           { label: "Currency", value: activeCurrency, onChange: setCurrency, options: currencyOptions, disabled: Boolean(lockedCurrency) },
@@ -1422,6 +1607,7 @@ export default function SalesInvoicesPage() {
           setType("All");
           setPayment("All");
           setCurrency(lockedCurrency ?? "All");
+          setFreightMode("All");
         }}
       />
       {visible.length ? (
@@ -1446,6 +1632,8 @@ export default function SalesInvoicesPage() {
                       (line) => line.invoiceNumber === item.id,
                     ),
                   );
+                  const linkedShipment = customerShipments.find((shipment) =>
+                    shipment.id === item.id || shipment.invoiceNumber === item.id);
                   return (
                     <tr
                       key={item.id}
@@ -1482,9 +1670,12 @@ export default function SalesInvoicesPage() {
                       <td>{item.due}</td>
                       <td>
                         {manifest ? (
-                          <StatusPill tone="green">
-                            {manifest.mode} · {manifest.manifestNumber}
-                          </StatusPill>
+                          <>
+                            <StatusPill tone="green">
+                              {manifest.mode} · {manifest.manifestNumber}
+                            </StatusPill>
+                            {linkedShipment ? <small className="block text-slate-400 mt-1">{shipmentLifecycleLabel(linkedShipment)}</small> : null}
+                          </>
                         ) : item.invoiceType === "Credit note" ? (
                           <span className="text-slate-400">
                             Not a shipment invoice
@@ -1498,7 +1689,7 @@ export default function SalesInvoicesPage() {
                           label="Select action"
                           actions={[
                             { label: "View invoice", icon: Eye, onSelect: () => setSearchParams({ invoice:item.id }) },
-                            { label: "Edit invoice", icon: Edit3, disabled: !hasPermission("sales:manage"), onSelect: () => { setSearchParams({ invoice:item.id }); setEditOpen(true); } },
+                            { label: "Edit invoice", icon: Edit3, disabled: !hasPermission("sales:manage"), onSelect: () => openInvoiceEditor(item) },
                             { label: "Download PDF", icon: Download, onSelect: () => downloadInvoice(item) },
                             { label: "Open manifest", icon: Ship, disabled: !manifest, onSelect: () => manifest && navigate(`/operations/manifests/${manifest.id}`) },
                             { label: "Issue credit note", icon: ReceiptText, disabled: !hasPermission("sales:manage") || item.invoiceType !== "Sales invoice", onSelect: () => setCreditOpen(true) },
@@ -1521,18 +1712,27 @@ export default function SalesInvoicesPage() {
           />
         </Card>
       ) : (
-        <Card className="invoice-table-card">
+        <Card className="invoice-table-card data-card">
           <EmptyState
             icon={<Search size={20} />}
+            eyebrow="Invoice workspace ready"
             title="No invoices match"
             description="Change the filters, or start a shipment to create its invoice automatically."
+          />
+          <Pagination
+            page={pages.page}
+            pageSize={pages.pageSize}
+            total={0}
+            onPageChange={pages.setPage}
+            onPageSizeChange={pages.setPageSize}
+            noun="invoices"
           />
         </Card>
       )}
       <InvoiceDetails
         invoice={selected}
         canEdit={hasPermission("sales:manage")}
-        onEdit={() => setEditOpen(true)}
+        onEdit={() => selected && openInvoiceEditor(selected)}
         onClose={() => {
           setEditOpen(false);
           setSearchParams({});

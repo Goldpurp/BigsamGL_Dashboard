@@ -1,3 +1,4 @@
+import { AppSelect } from '../components/AppSelect'
 import {
   Box,
   CircleAlert,
@@ -14,8 +15,8 @@ import {
   Ship,
   Tags,
 } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { Button, Card, ConfirmDialog, Drawer, EmptyState, ExportMenu, PageHeader, Pagination, StatusPill } from '../components/ui'
+import { useEffect, useMemo, useState } from 'react'
+import { Button, Card, ConfirmDialog, Drawer, EmptyState, ExportMenu, PageHeader, Pagination, StatusPill, WorkspaceSpotlight } from '../components/ui'
 import { useApp } from '../context/AppContext'
 import { useAuth } from '../context/AuthContext'
 import { useOperations } from '../context/OperationsContext'
@@ -23,6 +24,7 @@ import type { ServiceRouteOption } from '../data/service-routes'
 import { usePagination } from '../hooks/usePagination'
 import { money } from '../lib/format'
 import { countryNameFromCode, serviceRouteCountryLabel } from '../lib/manifest-corridor'
+import { randomPublicReference } from '../lib/public-reference'
 import type {
   Currency,
   ServicePriceCategory,
@@ -39,7 +41,7 @@ const publishedCategories: ServicePriceCategory[] = [
   'B2B & Custom',
   'Logistics add-ons',
 ]
-const branches: ServicePriceItem['branch'][] = ['All branches', 'Manchester', 'Lagos', 'Guangzhou']
+const branches: ServicePriceItem['branch'][] = ['Manchester', 'Lagos', 'Guangzhou']
 const methods: ServicePriceMethod[] = ['Air', 'Sea', 'Road', 'Other']
 const priceKinds: ServicePriceKind[] = ['Fixed', 'From', 'Range']
 const newCategoryValue = '__new_category__'
@@ -73,7 +75,7 @@ function matchesRouteCategory(item: ServicePriceItem, categoryName: string,
   const tab = routeCategoryTabs.find((value) => value.label === categoryName)
   if (!tab) return false
   if (item.method !== tab.mode) return false
-  if (item.branch !== tab.branch && item.branch !== 'All branches') return false
+  if (item.branch !== tab.branch) return false
   const routeText = normalise(`${item.route ?? ''} ${item.name} ${item.description}`)
   const routeWords = tab.destination
     .split(/[^a-z0-9]+/)
@@ -107,11 +109,9 @@ interface PriceDrawerProps {
   categories: ServicePriceCategory[]
   createCategory?: boolean
   onClose: () => void
-  skipConfirmation?: boolean
-  onSaved?: () => void
 }
 
-function PriceDrawer({ item, categories, createCategory = false, onClose, skipConfirmation = false, onSaved }: PriceDrawerProps) {
+function PriceDrawer({ item, categories, createCategory = false, onClose }: PriceDrawerProps) {
   const { servicePriceItems, saveServicePrice } = useOperations()
   const { user } = useAuth()
   const { notify } = useApp()
@@ -121,7 +121,6 @@ function PriceDrawer({ item, categories, createCategory = false, onClose, skipCo
   const [categoryChoice, setCategoryChoice] = useState<ServicePriceCategory>(publishedCategories[0])
   const [newCategory, setNewCategory] = useState('')
   const [group, setGroup] = useState('')
-  const [description, setDescription] = useState('')
   const [route, setRoute] = useState('')
   const [destinationCountryCodes, setDestinationCountryCodes] = useState('')
   const [destinationZone, setDestinationZone] = useState('')
@@ -142,7 +141,6 @@ function PriceDrawer({ item, categories, createCategory = false, onClose, skipCo
   const [taxIncluded, setTaxIncluded] = useState(false)
   const [isPublic, setIsPublic] = useState(true)
   const [displayOrder, setDisplayOrder] = useState('0')
-  const [confirm, setConfirm] = useState(false)
   const [saving, setSaving] = useState(false)
 
   useEffect(() => {
@@ -154,7 +152,6 @@ function PriceDrawer({ item, categories, createCategory = false, onClose, skipCo
       setCategoryChoice(createCategory ? newCategoryValue : publishedCategories[0])
       setNewCategory('')
       setGroup('')
-      setDescription('')
       setRoute('')
       setDestinationCountryCodes('')
       setDestinationZone('')
@@ -183,7 +180,6 @@ function PriceDrawer({ item, categories, createCategory = false, onClose, skipCo
     setCategoryChoice(item.category)
     setNewCategory('')
     setGroup(item.group ?? '')
-    setDescription(item.description)
     setRoute(item.route ?? '')
     setDestinationCountryCodes(item.destinationCountryCodes ?? '')
     setDestinationZone(item.destinationZone ?? '')
@@ -231,11 +227,10 @@ function PriceDrawer({ item, categories, createCategory = false, onClose, skipCo
     !destinationZone.trim() && 'Enter the customer-facing destination area.',
     numericPrice <= 0 && 'Enter a price greater than zero.',
     priceKind === 'Range' && numericUpperPrice < numericPrice && 'The highest price must be the same as or higher than the starting price.',
-    unit.trim().length < 3 && 'Explain how the price is charged.',
+    !unit.trim() && 'Choose how the price is charged.',
     minimumQuantity && Number(minimumQuantity) < 0 && 'Minimum quantity cannot be negative.',
     maximumQuantity && Number(maximumQuantity) < Number(minimumQuantity || 0) &&
       'Maximum quantity cannot be below the minimum.',
-    description.trim().length < 6 && 'Add a short, clear description.',
     duplicate && `A matching price already exists for ${branch}.`,
   ].filter(Boolean) as string[]
   const valid = errors.length === 0
@@ -248,17 +243,17 @@ function PriceDrawer({ item, categories, createCategory = false, onClose, skipCo
   }
 
   const save = async () => {
-    const number =
-      servicePriceItems.reduce((max, value) => Math.max(max, Number(value.id.replace(/\D/g, '')) || 0), 0) + 1
+    const automaticDescription = existing?.description?.trim() ||
+      `${name.trim()} · ${method} shipping to ${destinationZone.trim()}`
     const saved: ServicePriceItem = {
       ...existing,
-      id: existing?.id ?? `SPR-${String(number).padStart(3, '0')}`,
+      id: existing?.id ?? randomPublicReference('SPR-'),
       name: name.trim(),
       serviceCode: serviceCode.trim().toUpperCase(),
       code: code.trim().toUpperCase(),
       category: finalCategory,
       group: group.trim(),
-      description: description.trim(),
+      description: automaticDescription,
       route: savedRoute,
       destinationCountryCodes: destinationCountryCodes
         .split(',')
@@ -292,11 +287,9 @@ function PriceDrawer({ item, categories, createCategory = false, onClose, skipCo
     try {
       setSaving(true)
       await saveServicePrice(saved)
-      setConfirm(false)
-      onSaved?.()
       notify({
         title: existing ? 'Shipping price updated' : 'Shipping price added',
-        detail: skipConfirmation ? `${saved.category} · saved in fast editing mode.` : `${saved.category} · ${priceLabel(saved)} ${saved.unit}`,
+        detail: `${saved.category} · ${priceLabel(saved)} ${saved.unit}`,
       })
       onClose()
     } catch {
@@ -309,17 +302,8 @@ function PriceDrawer({ item, categories, createCategory = false, onClose, skipCo
       setSaving(false)
     }
   }
-  const requestSave = () => {
-    if (skipConfirmation) {
-      void save()
-      return
-    }
-    setConfirm(true)
-  }
-
   return (
-    <>
-      <Drawer
+    <Drawer
         open
         onClose={onClose}
         title={existing ? 'Edit shipping price' : createCategory ? 'Create a price list' : 'Add shipping price'}
@@ -328,9 +312,9 @@ function PriceDrawer({ item, categories, createCategory = false, onClose, skipCo
         footer={
           <>
             <Button onClick={onClose} disabled={saving}>Cancel</Button>
-            <Button variant="primary" disabled={!valid || saving} onClick={requestSave}>
+            <Button variant="primary" disabled={!valid || saving} onClick={() => void save()}>
               <ShieldCheck size={15} />
-              {saving ? 'Saving…' : skipConfirmation ? 'Save price' : 'Review price'}
+              {saving ? 'Saving…' : existing ? 'Save changes' : 'Add price'}
             </Button>
           </>
         }
@@ -348,7 +332,7 @@ function PriceDrawer({ item, categories, createCategory = false, onClose, skipCo
               <label className="field-label" htmlFor="price-category">
                 Category <span className="field-required">*</span>
               </label>
-              <select
+              <AppSelect
                 id="price-category"
                 className="field-select"
                 value={categoryChoice}
@@ -358,7 +342,7 @@ function PriceDrawer({ item, categories, createCategory = false, onClose, skipCo
                   <option key={value}>{value}</option>
                 ))}
                 <option value={newCategoryValue}>Create a new category…</option>
-              </select>
+              </AppSelect>
             </div>
             {categoryChoice === newCategoryValue && (
               <div>
@@ -469,7 +453,7 @@ function PriceDrawer({ item, categories, createCategory = false, onClose, skipCo
               <label className="field-label" htmlFor="price-method">
                 Shipping method <span className="field-required">*</span>
               </label>
-              <select
+              <AppSelect
                 id="price-method"
                 className="field-select"
                 value={method}
@@ -486,13 +470,13 @@ function PriceDrawer({ item, categories, createCategory = false, onClose, skipCo
                 {methods.map((value) => (
                   <option key={value}>{value}</option>
                 ))}
-              </select>
+              </AppSelect>
             </div>
             <div>
               <label className="field-label" htmlFor="price-kind">
                 Price type <span className="field-required">*</span>
               </label>
-              <select
+              <AppSelect
                 id="price-kind"
                 className="field-select"
                 value={priceKind}
@@ -501,13 +485,13 @@ function PriceDrawer({ item, categories, createCategory = false, onClose, skipCo
                 {priceKinds.map((value) => (
                   <option key={value}>{value}</option>
                 ))}
-              </select>
+              </AppSelect>
             </div>
             <div>
               <label className="field-label" htmlFor="price-branch">
                 Branch <span className="field-required">*</span>
               </label>
-              <select
+              <AppSelect
                 id="price-branch"
                 className="field-select"
                 value={branch}
@@ -516,7 +500,7 @@ function PriceDrawer({ item, categories, createCategory = false, onClose, skipCo
                 {branches.map((value) => (
                   <option key={value}>{value}</option>
                 ))}
-              </select>
+              </AppSelect>
             </div>
             <div>
               <label className="field-label" htmlFor="price-value">
@@ -552,7 +536,7 @@ function PriceDrawer({ item, categories, createCategory = false, onClose, skipCo
               <label className="field-label" htmlFor="price-currency">
                 Currency <span className="field-required">*</span>
               </label>
-              <select
+              <AppSelect
                 id="price-currency"
                 className="field-select"
                 value={currency}
@@ -562,13 +546,13 @@ function PriceDrawer({ item, categories, createCategory = false, onClose, skipCo
                 <option>NGN</option>
                 <option>CNY</option>
                 <option>USD</option>
-              </select>
+              </AppSelect>
             </div>
             <div>
               <label className="field-label" htmlFor="price-unit">
                 Charged by <span className="field-required">*</span>
               </label>
-              <select
+              <AppSelect
                 id="price-unit"
                 className="field-select"
                 value={unit}
@@ -583,7 +567,7 @@ function PriceDrawer({ item, categories, createCategory = false, onClose, skipCo
                 <option value="shipment">Flat shipment price</option>
                 <option value="surcharge">Surcharge</option>
                 <option value="service">Per service</option>
-              </select>
+              </AppSelect>
             </div>
             {method !== 'Sea' && <div>
               <label className="field-label" htmlFor="price-handling">Handling fee</label>
@@ -599,10 +583,11 @@ function PriceDrawer({ item, categories, createCategory = false, onClose, skipCo
               />
             </div>}
             {method !== 'Sea' && <div>
-              <label className="field-label" htmlFor="price-documentation">Documentation fee</label>
+              <label className="field-label" htmlFor="price-documentation">Documentation and processing fee</label>
               <input
                 id="price-documentation"
                 className="field-input"
+                aria-describedby="price-documentation-help"
                 type="number"
                 min="0"
                 step="0.01"
@@ -610,6 +595,7 @@ function PriceDrawer({ item, categories, createCategory = false, onClose, skipCo
                 onChange={(event) => setDocumentationFee(event.target.value)}
                 placeholder="0.00"
               />
+              <small className="field-help" id="price-documentation-help">Fixed charge for preparing shipment paperwork, customs forms, labels and administrative processing. Enter 0 when it is not charged.</small>
             </div>}
             {method !== 'Sea' && <div>
               <label className="field-label" htmlFor="price-minimum">Minimum charge</label>
@@ -669,7 +655,7 @@ function PriceDrawer({ item, categories, createCategory = false, onClose, skipCo
             </div>
             <div>
               <label className="field-label" htmlFor="price-tax">Tax</label>
-              <select
+              <AppSelect
                 id="price-tax"
                 className="field-select"
                 value={taxIncluded ? 'Included' : 'Not included'}
@@ -677,11 +663,11 @@ function PriceDrawer({ item, categories, createCategory = false, onClose, skipCo
               >
                 <option>Not included</option>
                 <option>Included</option>
-              </select>
+              </AppSelect>
             </div>
             <div>
               <label className="field-label" htmlFor="price-public">Customer website</label>
-              <select
+              <AppSelect
                 id="price-public"
                 className="field-select"
                 value={isPublic ? 'Published' : 'Internal only'}
@@ -689,7 +675,7 @@ function PriceDrawer({ item, categories, createCategory = false, onClose, skipCo
               >
                 <option>Published</option>
                 <option>Internal only</option>
-              </select>
+              </AppSelect>
             </div>
             <div>
               <label className="field-label" htmlFor="price-display-order">Display order</label>
@@ -703,26 +689,14 @@ function PriceDrawer({ item, categories, createCategory = false, onClose, skipCo
                 onChange={(event) => setDisplayOrder(event.target.value)}
               />
             </div>
-            <div className="form-grid-full">
-              <label className="field-label" htmlFor="price-description">
-                Simple description <span className="field-required">*</span>
-              </label>
-              <textarea
-                id="price-description"
-                className="field-textarea"
-                value={description}
-                onChange={(event) => setDescription(event.target.value)}
-                placeholder="Explain when this price is used."
-              />
-            </div>
           </div>
           {!valid && (
             <div className="pricing-validation">
               <CircleAlert size={17} />
               <div>
-                <strong>Complete these details to review the price</strong>
+                <strong>Complete the required price details</strong>
                 <ul>
-                  {errors.slice(0, 4).map((error) => (
+                  {errors.map((error) => (
                     <li key={error}>{error}</li>
                   ))}
                 </ul>
@@ -731,17 +705,6 @@ function PriceDrawer({ item, categories, createCategory = false, onClose, skipCo
           )}
         </div>
       </Drawer>
-      <ConfirmDialog
-        open={confirm}
-        onClose={() => setConfirm(false)}
-        onConfirm={() => void save()}
-        title={existing ? 'Save these price changes?' : 'Add this shipping price?'}
-        description="Check the route, method, amount and charging unit before saving."
-        impact={`${finalCategory} · ${name} · ${price || 0} ${currency} ${unit}`}
-        phrase="PRICE"
-        confirmLabel={existing ? 'Save changes' : 'Add price'}
-      />
-    </>
   )
 }
 
@@ -757,40 +720,7 @@ export default function SalesPricingPage() {
   const [selected, setSelected] = useState<ServicePriceItem | 'new' | null>(null)
   const [createCategory, setCreateCategory] = useState(false)
   const [statusItem, setStatusItem] = useState<ServicePriceItem | null>(null)
-  const [confirmedEditCount, setConfirmedEditCount] = useState(0)
-  const confirmationResetTimer = useRef<number | null>(null)
   const canManage = Boolean(user)
-  const fastPriceEditing = confirmedEditCount >= 3
-  useEffect(() => () => {
-    if (confirmationResetTimer.current !== null) {
-      window.clearTimeout(confirmationResetTimer.current)
-    }
-  }, [])
-  const recordSuccessfulEdit = () => {
-    setConfirmedEditCount((count) => count + 1)
-    if (confirmationResetTimer.current !== null) {
-      window.clearTimeout(confirmationResetTimer.current)
-    }
-    confirmationResetTimer.current = window.setTimeout(() => {
-      setConfirmedEditCount(0)
-      confirmationResetTimer.current = null
-    }, 10 * 60 * 1000)
-  }
-
-  useEffect(() => {
-    if (confirmedEditCount === 0) return undefined
-    const resetTimer = window.setTimeout(() => {
-      setConfirmedEditCount(0)
-      if (confirmedEditCount >= 3) {
-        notify({
-          title: 'Price safety check is back on',
-          detail: 'No price changes were made for 10 minutes.',
-          tone: 'warning',
-        })
-      }
-    }, 10 * 60 * 1000)
-    return () => window.clearTimeout(resetTimer)
-  }, [confirmedEditCount, notify])
 
   const routeCategoryTabs = useMemo(() => serviceRoutes.map((route) => ({
     label: routeCategoryLabel(route),
@@ -846,7 +776,6 @@ export default function SalesPricingPage() {
         item.status === 'Active' ? 'Inactive' : 'Active',
         user?.fullName ?? 'Dashboard staff',
       )
-      recordSuccessfulEdit()
       notify({
         title: item.status === 'Active' ? 'Shipping price turned off' : 'Shipping price reactivated',
         detail: `${item.code} · ${item.name}`,
@@ -865,10 +794,6 @@ export default function SalesPricingPage() {
     setStatusItem(null)
   }
   const requestStatusChange = (item: ServicePriceItem) => {
-    if (fastPriceEditing) {
-      void applyStatusChange(item)
-      return
-    }
     setStatusItem(item)
   }
   const openNew = (newList: boolean) => {
@@ -904,25 +829,19 @@ export default function SalesPricingPage() {
           </>
         }
       />
-      <section className="sales-section-hero sales-pricing-hero">
-        <div className="sales-section-hero-icon">
-          <Tags size={24} />
-        </div>
-        <div className="sales-section-hero-copy">
-          <span>Price list</span>
-          <h3>One clean place for shipment charges.</h3>
-          <p>Keep air, sea, custom cargo and add-on prices easy to find and safe to edit.</p>
-        </div>
-        <div className="sales-section-hero-chips">
-          <span>Editable lists</span>
-          <span>Route based</span>
-        </div>
-      </section>
-      <div className="sales-guidance-strip">
-        <span>Use active prices for new work.</span>
-        <span>Custom cargo can stay as quote-only.</span>
-          <span>{fastPriceEditing ? 'Fast editing is on and resets after 10 minutes without a change.' : 'First 3 changes ask for a safety check.'}</span>
-      </div>
+      <WorkspaceSpotlight
+        icon={<Tags size={27} />}
+        eyebrow="Price list"
+        title="One clean place for shipment charges."
+        description="Keep air, sea, custom cargo and add-on prices easy to find and safe to edit."
+        badges={["Editable lists", "Route based"]}
+        guidance={[
+          "Use active prices for new work.",
+          "Custom cargo can stay as quote-only.",
+          "Price changes save directly and confirm when complete.",
+        ]}
+        tone="violet"
+      />
       <div className="pricing-source-banner">
         <div className="pricing-source-icon">
           <Globe2 size={20} />
@@ -976,7 +895,7 @@ export default function SalesPricingPage() {
             placeholder="Price, route, code or group…"
           />
         </div>
-        <select
+        <AppSelect
           className="field-select compact-select"
           value={branch}
           onChange={(event) => setBranch(event.target.value)}
@@ -986,19 +905,19 @@ export default function SalesPricingPage() {
           {branches.map((value) => (
             <option key={value}>{value}</option>
           ))}
-        </select>
-        <select
+        </AppSelect>
+        <AppSelect
           className="field-select compact-select"
           value={method}
           onChange={(event) => setMethod(event.target.value)}
-          aria-label="Filter by shipping method"
+          aria-label="Transport"
         >
-          <option>All</option>
+          <option value="All">All transport</option>
           {methods.map((value) => (
             <option key={value}>{value}</option>
           ))}
-        </select>
-        <select
+        </AppSelect>
+        <AppSelect
           className="field-select compact-select"
           value={status}
           onChange={(event) => setStatus(event.target.value)}
@@ -1007,7 +926,7 @@ export default function SalesPricingPage() {
           <option>All</option>
           <option>Active</option>
           <option>Inactive</option>
-        </select>
+        </AppSelect>
         <Button
           size="sm"
           onClick={() => {
@@ -1024,44 +943,42 @@ export default function SalesPricingPage() {
       </div>
       <div className="shipping-price-list-shell">
         {visible.length ? (
-          <div className="service-price-grid shipping-price-grid">
+          <div className="service-price-grid shipping-price-grid" role="list">
             {pages.pageItems.map((item) => {
               const Icon = categoryIcon(item.category)
               return (
-                <Card className="service-price-card shipping-price-card" key={item.id}>
-                  <div className="service-price-head">
-                    <div className="exception-icon tone-blue">
-                      <Icon size={16} />
-                    </div>
+                <Card className="service-price-card shipping-price-card" key={item.id} role="listitem">
+                  <div className="shipping-price-row-icon" aria-hidden="true">
+                    <Icon size={17} />
+                  </div>
+                  <div className="shipping-price-identity">
                     <div className="shipping-price-badges">
+                      <span className="table-id">{item.code}</span>
                       {item.source === 'Published website' && <span className="source-badge">Website price</span>}
                       <StatusPill tone={item.status === 'Active' ? 'green' : 'amber'}>{item.status}</StatusPill>
                     </div>
+                    <h3>{item.name}</h3>
+                    <div className="shipping-price-route">
+                      <span>{item.route ?? 'Route not set'}</span>
+                      <b>·</b>
+                      <span>{item.method ?? 'Other'}</span>
+                    </div>
                   </div>
-                  <span className="table-id">{item.code}</span>
-                  <h3>{item.name}</h3>
-                  <div className="shipping-price-route">
-                    <span>{item.route ?? 'Route not set'}</span>
-                    <b>·</b>
-                    <span>{item.method ?? 'Other'}</span>
+                  <div className="shipping-price-content">
+                    <p>{item.description}</p>
+                    <div className="shipping-price-details">
+                      {item.group && <span>{item.group}</span>}
+                      {item.handlingFee !== undefined && (
+                        <span>+ {money(item.handlingFee, item.handlingFeeCurrency ?? item.currency)} handling</span>
+                      )}
+                      {item.minimumCharge && <span>{item.minimumCharge}</span>}
+                      {item.schedule && <span>{item.schedule}</span>}
+                      {item.deliveryTime && <span>{item.deliveryTime}</span>}
+                    </div>
                   </div>
-                  <p>{item.description}</p>
-                  <div className="service-price-value">
-                    <strong>{priceLabel(item)}</strong>
-                    <span>{item.unit}</span>
-                  </div>
-                  <div className="shipping-price-details">
-                    {item.group && <span>{item.group}</span>}
-                    {item.handlingFee !== undefined && (
-                      <span>+ {money(item.handlingFee, item.handlingFeeCurrency ?? item.currency)} handling</span>
-                    )}
-                    {item.minimumCharge && <span>{item.minimumCharge}</span>}
-                    {item.schedule && <span>{item.schedule}</span>}
-                    {item.deliveryTime && <span>{item.deliveryTime}</span>}
-                  </div>
-                  <div className="service-price-meta">
-                    <span>{item.branch}</span>
-                    <span>Tax {item.taxIncluded ? 'included' : 'added later'}</span>
+                  <div className="service-price-value shipping-price-amount">
+                    <div><strong>{priceLabel(item)}</strong><span>{item.unit}</span></div>
+                    <small>{item.branch} · Tax {item.taxIncluded ? 'included' : 'added later'}</small>
                   </div>
                   {canManage && (
                     <div className="service-price-actions">
@@ -1104,8 +1021,6 @@ export default function SalesPricingPage() {
         categories={categories}
         createCategory={createCategory}
         onClose={closeDrawer}
-        skipConfirmation={fastPriceEditing}
-        onSaved={recordSuccessfulEdit}
       />
       <ConfirmDialog
         open={Boolean(statusItem)}

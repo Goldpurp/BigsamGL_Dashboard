@@ -1,10 +1,9 @@
-import { Building2, Filter, Plus, Search, ShieldCheck, Target, UserRoundCheck, Users } from 'lucide-react'
-import { useState } from 'react'
+import { Building2, Filter, Mail, MapPin, Plus, ShieldCheck, Target, UserRoundCheck, Users } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
-import { Avatar, Button, Card, Drawer, EmptyState, ExportMenu, PageHeader, Pagination, SectionHeader, StatusPill } from '../components/ui'
+import { Avatar, Button, Card, Drawer, EmptyState, ExportMenu, FilterBar, PageHeader, StatusPill } from '../components/ui'
 import { useOperations } from '../context/OperationsContext'
-import { usePagination } from '../hooks/usePagination'
-import { maskedEmail, safeRecordRef } from '../lib/format'
+import { useAuth } from '../context/AuthContext'
 import type { StaffMember } from '../types'
 
 function accountTone(status: StaffMember['accountStatus']) {
@@ -13,151 +12,99 @@ function accountTone(status: StaffMember['accountStatus']) {
 
 function StaffDrawer({ person, onClose }: { person: StaffMember | null; onClose: () => void }) {
   if (!person) return null
-  return (
-    <Drawer open onClose={onClose} title={person.name} description={`${safeRecordRef(person.employeeNumber ?? person.id,'Staff')} · ${person.branch}`} width="lg">
-      <div className="profile-summary">
+  const reference = person.employeeNumber ?? person.id
+  return <Drawer open onClose={onClose} title={person.name} description={`${reference} · ${person.branch}`} width="lg" footer={<Button onClick={onClose}>Close</Button>}>
+    <div className="contact-detail-shell">
+      <section className="contact-detail-hero workforce-profile-hero">
         <Avatar initials={person.initials} size="lg" tone="blue"/>
-        <h3>{person.name}</h3>
-        <p>{maskedEmail(person.email)} · {person.role}</p>
-        <div className="mt-3 flex justify-center">
-          <StatusPill tone={accountTone(person.accountStatus)}>{person.accountStatus}</StatusPill>
+        <div className="contact-detail-hero-copy">
+          <div className="contact-detail-badges"><span className="contact-type-pill">{person.role}</span><span className="contact-hub-pill"><MapPin size={13}/>{person.branch}</span></div>
+          <h3>{person.name}</h3><p>{person.jobTitle} · {person.status}</p><strong className="contact-public-reference">{reference}</strong>
         </div>
+        <StatusPill tone={accountTone(person.accountStatus)}>{person.accountStatus}</StatusPill>
+      </section>
+      <div className="contact-quick-grid">
+        <div className="contact-info-card"><span className="contact-info-icon"><Mail size={17}/></span><div><small>Work email</small><strong>{person.email}</strong></div></div>
+        <div className="contact-info-card"><span className="contact-info-icon"><Building2 size={17}/></span><div><small>Role and hub</small><strong>{person.role} · {person.branch}</strong></div></div>
+        <div className="contact-info-card"><span className="contact-info-icon"><UserRoundCheck size={17}/></span><div><small>Last access</small><strong>{person.lastAccess}</strong></div></div>
+        <div className="contact-info-card"><span className="contact-info-icon"><Target size={17}/></span><div><small>Joined</small><strong>{person.joinedAt}</strong></div></div>
       </div>
-      <div className="profile-grid">
-        <div className="profile-stat"><span>Branch</span><strong>{person.branch}</strong></div>
-        <div className="profile-stat"><span>Department</span><strong>{person.department}</strong></div>
-      </div>
-      <div className="detail-list">
-        <div className="detail-row"><span>Staff reference</span><strong>{safeRecordRef(person.employeeNumber ?? person.id,'Staff')}</strong></div>
-        <div className="detail-row"><span>Role</span><strong>{person.role}</strong></div>
+      <div className="detail-list workforce-detail-list">
+        <div className="detail-row"><span>Staff reference</span><strong>{reference}</strong></div>
+        <div className="detail-row"><span>Role and access group</span><strong>{person.role}</strong></div>
         <div className="detail-row"><span>Work setting</span><strong>{person.status}</strong></div>
-        <div className="detail-row"><span>Joined</span><strong>{person.joinedAt}</strong></div>
-        <div className="detail-row"><span>Last access</span><strong>{person.lastAccess}</strong></div>
         <div className="detail-row"><span>Created by</span><strong>{person.createdBy}</strong></div>
       </div>
-      {person.suspensionReason && (
-        <div className="issue-caution">
-          <ShieldCheck size={15}/>
-          <p><strong>Access note:</strong> {person.suspensionReason}</p>
-        </div>
-      )}
-    </Drawer>
-  )
+      {person.suspensionReason && <div className="issue-caution"><ShieldCheck size={15}/><p><strong>Access note:</strong> {person.suspensionReason}</p></div>}
+    </div>
+  </Drawer>
 }
 
 export default function WorkforcePage() {
   const [query, setQuery] = useState('')
+  const [branch, setBranch] = useState('All')
+  const [accountStatus, setAccountStatus] = useState('All')
+  const [visibleCount, setVisibleCount] = useState(18)
+  const loadMoreRef = useRef<HTMLDivElement | null>(null)
   const [searchParams, setSearchParams] = useSearchParams()
   const { staffMembers } = useOperations()
+  const { hasPermission } = useAuth()
+  const canManageStaff = hasPermission('workforce:manage')
   const selected = staffMembers.find((item) => item.id === searchParams.get('staff')) ?? null
   const visibleStaff = staffMembers.filter((item) => item.accountStatus !== 'Archived')
+  const normalizedQuery = query.trim().toLowerCase()
   const filtered = visibleStaff.filter((item) =>
-    `${item.name} ${item.email} ${item.id} ${item.role} ${item.department} ${item.branch}`
-      .toLowerCase()
-      .includes(query.toLowerCase()),
+    `${item.name} ${item.email} ${item.employeeNumber ?? ''} ${item.role} ${item.jobTitle} ${item.branch}`.toLowerCase().includes(normalizedQuery)
+      && (branch === 'All' || item.branch === branch)
+      && (accountStatus === 'All' || item.accountStatus === accountStatus),
   )
-  const pages = usePagination(filtered, 10, query)
-  const branches = new Set(visibleStaff.map((item) => item.branch)).size
-  const departments = new Set(visibleStaff.map((item) => item.department)).size
-  const exportRows = staffMembers.map((item) => ({
-    StaffReference: safeRecordRef(item.employeeNumber ?? item.id, 'Staff'),
-    Name: item.name,
-    Email: maskedEmail(item.email),
-    Role: item.role,
-    Department: item.department,
-    Branch: item.branch,
-    WorkSetting: item.status,
-    AccountStatus: item.accountStatus,
-    Joined: item.joinedAt,
-    LastAccess: item.lastAccess,
-  }))
+  const displayedStaff = filtered.slice(0, visibleCount)
+  const assignedLocations = Array.from(new Set(visibleStaff.map((item) => item.branch))).sort((left, right) => left.localeCompare(right))
+  const roleCount = new Set(visibleStaff.map((item) => item.role)).size
 
+  useEffect(() => { setVisibleCount(18) }, [accountStatus, branch, query])
+  useEffect(() => {
+    if (visibleCount >= filtered.length) return
+    const target = loadMoreRef.current
+    if (!target || typeof IntersectionObserver === 'undefined') return
+    const observer = new IntersectionObserver((entries) => {
+      if (entries[0]?.isIntersecting) setVisibleCount((current) => Math.min(current + 18, filtered.length))
+    }, { rootMargin:'260px 0px' })
+    observer.observe(target)
+    return () => observer.disconnect()
+  }, [filtered.length, visibleCount])
+
+  const exportRows = staffMembers.map((item) => ({
+    StaffReference:item.employeeNumber ?? item.id, Name:item.name, Email:item.email, Role:item.role,
+    JobTitle:item.jobTitle, Branch:item.branch, WorkSetting:item.status, AccountStatus:item.accountStatus, Joined:item.joinedAt, LastAccess:item.lastAccess,
+  }))
   const metrics = [
     { label:'Staff profiles', value:String(visibleStaff.length), meta:'Current team directory', icon:Users },
     { label:'Active accounts', value:String(visibleStaff.filter((item) => item.accountStatus === 'Active').length), meta:'Can use the dashboard', icon:UserRoundCheck },
-    { label:'Branches', value:String(branches), meta:'Manchester, Lagos and Guangzhou', icon:Building2 },
-    { label:'Departments', value:String(departments), meta:'Clear team ownership', icon:Target },
+    { label:'Locations', value:String(assignedLocations.length), meta:'Staff access assignments', icon:Building2 },
+    { label:'Company roles', value:String(roleCount), meta:'MD, manager, supervisor, secretary and logistics', icon:Target },
   ]
+  const clear = () => { setQuery(''); setBranch('All'); setAccountStatus('All') }
 
-  return (
-    <>
-      <PageHeader
-        eyebrow="Workforce"
-        title="Staff directory and access"
-        description="Find staff details, roles, branches and account access in one clear list."
-        actions={
-          <>
-            <ExportMenu filename="staff-list" rows={exportRows}/>
-            <Link to="/admin"><Button variant="primary"><Plus size={15}/>Manage staff</Button></Link>
-          </>
-        }
-      />
-      <div className="mini-stat-grid">
-        {metrics.map((item) => {
-          const Icon = item.icon
-          return (
-            <Card className="mini-stat" key={item.label}>
-              <div className="mini-stat-head"><span>{item.label}</span><Icon size={15}/></div>
-              <strong>{item.value}</strong>
-              <small>{item.meta}</small>
-            </Card>
-          )
-        })}
-      </div>
-      <div className="toolbar">
-        <div className="search-field">
-          <Search size={15}/>
-          <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Staff name, email, role or employee number…"/>
-        </div>
-        <button className="filter-button" onClick={() => setQuery('')}><Filter size={14}/>Clear</button>
-      </div>
-      <div className="workspace-grid">
-        <div>
-          {filtered.length ? <><div className="staff-grid">
-            {pages.pageItems.map((person, index) => (
-              <Card className="staff-card" key={person.id} onClick={() => setSearchParams({ staff:person.id })}>
-                <div className="staff-card-top">
-                  <Avatar initials={person.initials} tone={index % 3 === 0 ? 'green' : index % 3 === 1 ? 'blue' : 'violet'}/>
-                  <div className="staff-card-copy"><strong>{person.name}</strong><span>{person.role}</span></div>
-                </div>
-                <div className="staff-meta">
-                  <span>{person.branch} · {safeRecordRef(person.employeeNumber ?? person.id,'Staff')}</span>
-                  <StatusPill tone={accountTone(person.accountStatus)}>{person.accountStatus}</StatusPill>
-                </div>
-                <div className="mt-2 text-[9.5px] text-slate-400">
-                  <span className="block">{maskedEmail(person.email)}</span>
-                  <span className="mt-1 block">{person.department} · {person.status}</span>
-                </div>
-              </Card>
-            ))}
-          </div><Pagination {...pages} itemLabel="staff"/></> : <Card><EmptyState icon={<Users size={21}/>} eyebrow={visibleStaff.length ? 'No search results':'Team directory ready'} title={visibleStaff.length ? 'No staff members match':'No staff profiles yet'} description={visibleStaff.length ? 'Clear the search or try a role, branch, email or employee number.':'Create the first staff account from Admin tools to build this directory.'} action={visibleStaff.length ? <Button onClick={() => setQuery('')}><Filter size={13}/>Clear search</Button> : <Link className="button button-primary button-sm" to="/admin">Manage staff</Link>}/></Card>}
-        </div>
-        <aside className="space-y-3.5">
-          <Card>
-            <SectionHeader title="Account safety" description="Simple staff-access checks"/>
-            <div className="access-security-list">
-              <span><ShieldCheck size={13}/>Review admin access every 90 days</span>
-              <span><ShieldCheck size={13}/>End all sessions after suspension</span>
-              <span><ShieldCheck size={13}/>Keep staff access changes in the audit log</span>
-            </div>
-          </Card>
-          <Card>
-            <SectionHeader title="Team by branch" description="Current staff profiles"/>
-            <div className="side-list">
-              {['Manchester','Lagos','Guangzhou'].map((branch) => (
-                <div className="side-item" key={branch}>
-                  <div className="exception-icon tone-blue"><Building2 size={15}/></div>
-                  <div className="side-item-copy">
-                    <strong>{branch}</strong>
-                    <span>{visibleStaff.filter((item) => item.branch === branch).length} staff profiles</span>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </Card>
-        </aside>
-      </div>
-      <StaffDrawer person={selected} onClose={() => setSearchParams({})}/>
-    </>
-  )
+  return <>
+    <PageHeader eyebrow="Workforce" title="Staff directory and access" description="A full-width operating directory for staff identity, team placement and dashboard access." actions={<><ExportMenu filename="staff-list" rows={exportRows}/>{canManageStaff && <Link to="/admin"><Button variant="primary"><Plus size={15}/>Manage staff</Button></Link>}</>}/>
+    <div className="mini-stat-grid">{metrics.map((item) => { const Icon = item.icon; return <Card className="mini-stat" key={item.label}><div className="mini-stat-head"><span>{item.label}</span><Icon size={15}/></div><strong>{item.value}</strong><small>{item.meta}</small></Card> })}</div>
+    <FilterBar searchValue={query} onSearchChange={setQuery} searchPlaceholder="Search staff name, email, role or employee number…" selects={[{label:'Hub',value:branch,onChange:setBranch,options:['All',...assignedLocations]},{label:'Account state',value:accountStatus,onChange:setAccountStatus,options:['All','Active','Pending','Suspended']}]} onClear={clear}/>
+
+    <div className="workforce-support-grid">
+      <Card className="workforce-safety-card"><span className="workforce-support-icon"><ShieldCheck size={20}/></span><div><strong>Account safety</strong><p>Review admin access every 90 days, end active sessions after suspension, and retain every access change in the audit log.</p></div></Card>
+      <Card className="workforce-branch-card"><div><small>Team by assigned location</small><strong>Current staff profiles</strong></div><div className="workforce-branch-counts">{assignedLocations.map((item) => <span key={item}><Building2 size={13}/><b>{item}</b><em>{visibleStaff.filter((person) => person.branch === item).length}</em></span>)}</div></Card>
+    </div>
+
+    {filtered.length ? <>
+      <div className="workforce-card-grid">{displayedStaff.map((person, index) => <button type="button" className="workforce-staff-card" key={person.id} onClick={() => setSearchParams({ staff:person.id })}>
+        <div className="workforce-staff-head"><Avatar initials={person.initials} tone={index % 3 === 0 ? 'green' : index % 3 === 1 ? 'blue' : 'violet'}/><div><strong>{person.name}</strong><span>{person.role}</span></div><StatusPill tone={accountTone(person.accountStatus)}>{person.accountStatus}</StatusPill></div>
+        <div className="workforce-staff-ref">{person.employeeNumber ?? person.id}</div>
+        <div className="workforce-staff-details"><span><Building2 size={13}/>{person.jobTitle}</span><span><MapPin size={13}/>{person.branch}</span><span><Mail size={13}/>{person.email}</span></div>
+        <div className="workforce-staff-foot"><span>{person.status}</span><strong>View staff profile</strong></div>
+      </button>)}</div>
+      <div ref={loadMoreRef} className="director-infinite-status" aria-live="polite">{visibleCount < filtered.length ? <><span className="director-loading-dot"/>Loading more staff…</> : `All ${filtered.length} staff profile${filtered.length === 1 ? '' : 's'} shown`}</div>
+    </> : <Card><EmptyState icon={<Users size={21}/>} eyebrow={visibleStaff.length ? 'No filter results':'Team directory ready'} title={visibleStaff.length ? 'No staff members match':'No staff profiles yet'} description={visibleStaff.length ? 'Clear the filters or try a different role, branch, email or employee number.':'No staff profiles are available for this hub yet.'} action={visibleStaff.length ? <Button onClick={clear}><Filter size={13}/>Clear filters</Button> : canManageStaff ? <Link className="button button-primary button-sm" to="/admin">Manage staff</Link> : undefined}/></Card>}
+    <StaffDrawer person={selected} onClose={() => setSearchParams({})}/>
+  </>
 }

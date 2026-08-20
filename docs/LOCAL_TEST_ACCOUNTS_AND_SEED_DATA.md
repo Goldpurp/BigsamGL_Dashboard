@@ -35,7 +35,7 @@ history. Opening a shipment or manifest should lead back to the same client,
 invoice, cargo record, route, branch currency, tracking data, and financial
 documents.
 
-Invoice numbers are immutable and use the `BGL0000INV` structure. Receipt,
+Invoice numbers are immutable and new records use the non-enumerable `BGL{12 random digits}INV` structure. Receipt,
 manifest, transaction, purchase, payout, and credit-note records have their
 own unique company sequences.
 

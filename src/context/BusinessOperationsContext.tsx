@@ -3,11 +3,8 @@ import type {
   AppointmentStatus,
   BusinessAppointment,
   BusinessContact,
-  InventoryItem,
   PurchaseOrder,
   PurchaseOrderStatus,
-  StockMovement,
-  StockMovementType,
   Supplier,
 } from '../types'
 
@@ -18,17 +15,7 @@ export interface PurchaseOrderDraft {
   note: string
   requestedBy: string
   submitForApproval: boolean
-  lines: Array<{ itemName: string; description: string; quantity: number; unit: string; unitPrice: number; inventoryItemId?: string }>
-}
-export interface StockMovementDraft {
-  itemId: string
-  type: StockMovementType
-  quantity: number
-  fromLocation: string
-  toLocation: string
-  reference: string
-  reason: string
-  actor: string
+  lines: Array<{ itemName: string; description: string; quantity: number; unit: string; unitPrice: number }>
 }
 export interface ContactDraft {
   type: 'Director'
@@ -58,18 +45,16 @@ export interface OperationResult<T = undefined> {
 export interface BusinessOperationsValue {
   suppliers: Supplier[]
   purchaseOrders: PurchaseOrder[]
-  inventoryItems: InventoryItem[]
-  stockMovements: StockMovement[]
   partnerContacts: BusinessContact[]
   appointments: BusinessAppointment[]
   createPurchaseOrder: (draft: PurchaseOrderDraft) => Promise<OperationResult<PurchaseOrder>>
   setPurchaseOrderStatus: (id: string, status: PurchaseOrderStatus, actor: string) => Promise<OperationResult<PurchaseOrder>>
-  receivePurchaseOrder: (id: string, actor: string) => Promise<OperationResult<PurchaseOrder>>
-  recordStockMovement: (draft: StockMovementDraft) => Promise<OperationResult<StockMovement>>
   createContact: (draft: ContactDraft) => Promise<OperationResult<BusinessContact>>
+  updateContact: (id: string, draft: ContactDraft) => Promise<OperationResult<BusinessContact>>
   createSupplier: (draft: SupplierDraft) => Promise<OperationResult<Supplier>>
+  updateSupplier: (id: string, draft: SupplierDraft, active?: boolean) => Promise<OperationResult<Supplier>>
   createAppointment: (draft: Omit<BusinessAppointment, 'id'>) => Promise<OperationResult<BusinessAppointment>>
-  setAppointmentStatus: (id: string, status: AppointmentStatus, actor: string) => Promise<OperationResult<BusinessAppointment>>
+  setAppointmentStatus: (id: string, status: AppointmentStatus, actor: string, reason?: string) => Promise<OperationResult<BusinessAppointment>>
 }
 
 export const BusinessOperationsContext = createContext<BusinessOperationsValue | null>(null)

@@ -1,3 +1,13 @@
+import { createUuid } from './uuid'
+import { announceBusinessDataChange, isBusinessMutation } from './quiet-data-sync'
+
+const apiBaseUrl = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/+$/, '')
+
+export function apiUrl(path: string) {
+  if (!path.startsWith('/')) throw new Error('API paths must start with /.')
+  return `${apiBaseUrl}${path}`
+}
+
 export interface ProblemDetails {
   type?: string
   title: string
@@ -34,7 +44,7 @@ class ApiClient {
   private accessToken: string | null = null
   private activeBranch = ''
   private refreshing: Promise<boolean> | null = null
-  private readonly baseUrl = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/+$/, '')
+  private readonly baseUrl = apiBaseUrl
   private readonly appEnvironment =
     import.meta.env.VITE_APP_ENV === 'production' ? 'production' : 'local'
   private readonly timeoutMs = 20_000
@@ -43,7 +53,7 @@ class ApiClient {
     const key = 'bigsam_device_id'
     const existing = window.localStorage.getItem(key)
     if (existing) return existing
-    const created = crypto.randomUUID()
+    const created = createUuid()
     window.localStorage.setItem(key, created)
     return created
   }
@@ -53,7 +63,11 @@ class ApiClient {
   }
 
   setActiveBranch(branch?: string | null) {
-    this.activeBranch = branch?.trim() ?? ''
+    const selected = branch?.trim() ?? ''
+    if (selected.toLowerCase() === 'all') {
+      throw new Error('Combined hub access is disabled. Select one hub before loading data.')
+    }
+    this.activeBranch = selected
   }
 
   private async refreshSession() {
@@ -64,7 +78,7 @@ class ApiClient {
       credentials: 'include',
       cache: 'no-store',
       referrerPolicy: 'strict-origin-when-cross-origin',
-      headers: { Accept: 'application/json', 'Content-Type':'application/json', 'X-Requested-With': 'BigsamGL-Dashboard', 'X-BiGSAM-App-Environment': this.appEnvironment, ...(this.activeBranch ? { 'X-Active-Branch':this.activeBranch } : {}), 'X-Correlation-ID': crypto.randomUUID(), 'X-Device-ID':this.getDeviceId() },
+      headers: { Accept: 'application/json', 'Content-Type':'application/json', 'X-Requested-With': 'BigsamGL-Dashboard', 'X-BiGSAM-App-Environment': this.appEnvironment, ...(this.activeBranch ? { 'X-Active-Branch':this.activeBranch } : {}), 'X-Correlation-ID': createUuid(), 'X-Device-ID':this.getDeviceId() },
     })
       .then(async (response) => {
         if (!response.ok) return false
@@ -95,7 +109,7 @@ class ApiClient {
           'X-Requested-With': 'BigsamGL-Dashboard',
           'X-BiGSAM-App-Environment': this.appEnvironment,
           ...(this.activeBranch ? { 'X-Active-Branch':this.activeBranch } : {}),
-          'X-Correlation-ID': crypto.randomUUID(),
+          'X-Correlation-ID': createUuid(),
           'X-Device-ID': this.getDeviceId(),
           ...(init.body && !(init.body instanceof FormData)
             ? { 'Content-Type': 'application/json' }
@@ -121,6 +135,11 @@ class ApiClient {
         problem = { title: response.statusText || 'Request failed', status: response.status }
       }
       throw new ApiProblem(problem)
+    }
+
+    if (isBusinessMutation(init.method, path)) {
+      const requestHeaders = new Headers(init.headers)
+      announceBusinessDataChange(requestHeaders.get('X-Active-Branch') ?? this.activeBranch)
     }
 
     return response

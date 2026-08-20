@@ -1,80 +1,395 @@
-import { Anchor, ChevronLeft, Clock3, Eye, EyeOff, MapPin, PackageCheck, RefreshCw, Send, ShieldCheck } from 'lucide-react'
-import { useMemo, useState } from 'react'
-import { Link, useNavigate, useParams } from 'react-router-dom'
-import { Avatar, Button, Card, ConfirmDialog, EmptyState, ExportMenu, PageHeader, SectionHeader, StatusPill } from '../components/ui'
-import { MscTrackingPreview } from '../components/MscTrackingPreview'
+import { AppSelect } from '../components/AppSelect'
+import {
+  Anchor, Check, CheckCircle2, ChevronLeft, Clock3, Copy,
+  ExternalLink, Eye, Link2, MapPin, Pencil, Plane, Send, ShieldCheck,
+  Ship, UsersRound, X,
+} from 'lucide-react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
+import { Link, useParams } from 'react-router-dom'
+import { Button, Card, ConfirmDialog, EmptyState } from '../components/ui'
+import { useApp } from '../context/AppContext'
 import { useAuth } from '../context/AuthContext'
 import { useOperations } from '../context/OperationsContext'
-import { fetchMscTracking, isValidMscContainerNumber, usesLiveIntegrations, type MscReferenceType } from '../lib/integration-adapters'
-import { maskedEmail, maskedPhone } from '../lib/format'
-import type { ExternalCarrierUpdate, ShipmentStatus } from '../types'
+import { userFacingError } from '../lib/api-client'
+import {
+  connectManifestTracking, getManifestTracking, listCarrierTrackingOptions,
+  editManifestTrackingUpdate, publishManifestTrackingUpdate,
+  type CarrierTrackingOption, type ManifestTrackingDetail,
+  type ManifestTrackingEvent,
+} from '../lib/manifest-tracking'
+import { sortTrackingJourneyEvents } from '../lib/tracking-journey'
 
-const statuses: ShipmentStatus[] = ['Incoming','Pickup booked','In warehouse','Ready to leave','On the move','Delayed','Delivered']
+const publicStatuses = ['Departed', 'In transit', 'Arrived'] as const
+type PublicStatus = typeof publicStatuses[number]
+
+const statusMessage = (status: PublicStatus, origin: string, destination: string) => {
+  if (status === 'Departed') return `Your shipment has departed ${origin} and is on the way.`
+  if (status === 'Arrived') return `Your shipment has arrived at ${destination} and is available for pickup.`
+  return 'Your shipment is in transit.'
+}
+
+const localDateTime = (date = new Date()) => {
+  const offset = date.getTimezoneOffset() * 60_000
+  return new Date(date.getTime() - offset).toISOString().slice(0, 16)
+}
+
+const displayDate = (value?: string | null, includeTime = false) => {
+  if (!value) return 'Not confirmed'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return value
+  return new Intl.DateTimeFormat('en-GB', {
+    day:'2-digit', month:'short', year:'numeric',
+    ...(includeTime ? { hour:'2-digit', minute:'2-digit' } : {}),
+  }).format(date)
+}
+
+const eventStateLabel = (event: ManifestTrackingEvent) => {
+  if (event.reviewState === 'Published') return 'Customer visible'
+  if (event.reviewState === 'Rejected') return 'Rejected'
+  if (event.reviewState === 'Reviewed') return 'Reviewed'
+  return 'Staff only'
+}
+
+const readableTrackingStatus = (value?: ManifestTrackingDetail['connection']['status']) => {
+  if (!value) return 'Carrier not connected'
+  return value.replace(/([a-z])([A-Z])/g, '$1 $2')
+}
+
+const eventFingerprint = (event: ManifestTrackingEvent) => [
+  event.source,
+  event.kind,
+  event.reviewState,
+  event.internalTitle,
+  event.internalDescription,
+  event.publicTitle,
+  event.publicDescription,
+  event.place,
+  event.occurredAt,
+  event.estimatedAt,
+].join('|')
 
 export default function ShipmentTrackingPage() {
-  const { shipmentId } = useParams()
-  const navigate = useNavigate()
-  const { user, hasPermission } = useAuth()
-  const { shipments, manifests, customers, publishShipmentUpdate } = useOperations()
-  const shipment = shipments.find((item) => item.id === shipmentId) ?? shipments[0]
-  const manifest = manifests.find((item) => item.batchId === shipment.id || item.manifestNumber === shipment.batch || item.shipmentName === shipment.batch)
-  const [status, setStatus] = useState<ShipmentStatus>(shipment.status)
-  const [location, setLocation] = useState(shipment.location)
-  const [note, setNote] = useState('')
-  const [customerVisible, setCustomerVisible] = useState(true)
-  const [confirmOpen, setConfirmOpen] = useState(false)
-  const [carrierConfirmOpen, setCarrierConfirmOpen] = useState(false)
-  const [provider, setProvider] = useState('MSC')
-  const [referenceType, setReferenceType] = useState<MscReferenceType>('ContainerNumber')
-  const [externalTracking, setExternalTracking] = useState(shipment.carrier?.externalTrackingNumber ?? '')
-  const [carrierUpdate, setCarrierUpdate] = useState<ExternalCarrierUpdate | null>(null)
-  const [fetchingCarrier, setFetchingCarrier] = useState(false)
-  const validMscReference = referenceType !== 'ContainerNumber' ||
-    isValidMscContainerNumber(externalTracking)
-  const affected = useMemo(() => customers.filter((customer) => shipment.clientIds.includes(customer.id)), [shipment.clientIds])
-  const publish = () => { publishShipmentUpdate({ shipmentId:shipment.id, status, location, note, customerVisible, actor:user?.fullName ?? 'Staff user' }); setConfirmOpen(false); setNote(''); setCarrierUpdate(null) }
-  const exportRows = shipment.milestones.map((item) => ({ Date:item.timestamp, Status:item.status, Location:item.location, Update:item.note, 'Shown to customer':item.customerVisible ? 'Yes':'No', 'Changed by':item.editedBy }))
+  const { shipmentId: manifestReference } = useParams()
+  const { hasPermission, user } = useAuth()
+  const queryClient = useQueryClient()
+  const { notify } = useApp()
+  const { manifests, refreshOperations } = useOperations()
+  const manifest = manifests.find((item) => item.id === manifestReference || item.manifestNumber === manifestReference)
+  const manifestId = manifest?.id
+  const isAir = manifest?.mode === 'Air'
+  const [detail, setDetail] = useState<ManifestTrackingDetail | null>(null)
+  const [carriers, setCarriers] = useState<CarrierTrackingOption[]>([])
+  const [loading, setLoading] = useState(true)
+  const [savingConnection, setSavingConnection] = useState(false)
+  const [publishing, setPublishing] = useState(false)
+  const [connectConfirmOpen, setConnectConfirmOpen] = useState(false)
+  const [publishConfirmOpen, setPublishConfirmOpen] = useState(false)
+  const [shippingCompany, setShippingCompany] = useState('')
+  const [provider, setProvider] = useState('OTHER')
+  const [externalReference, setExternalReference] = useState('')
+  const [status, setStatus] = useState<PublicStatus>('Departed')
+  const [place, setPlace] = useState('')
+  const [message, setMessage] = useState('')
+  const [occurredAt, setOccurredAt] = useState(localDateTime())
+  const [editingEvent, setEditingEvent] = useState<ManifestTrackingEvent | null>(null)
 
-  const fetchCarrier = async () => {
-    setCarrierConfirmOpen(false)
-    if (usesLiveIntegrations && !manifest) return
-    setFetchingCarrier(true)
-    try {
-      const update = await fetchMscTracking(manifest?.id ?? shipment.id, externalTracking, referenceType)
-      setCarrierUpdate(update)
-      setStatus(update.status)
-      setLocation(update.location)
-      setNote(`${update.title}. ${update.description} Expected delivery: ${update.estimatedDeliveryAt}.`)
-      setCustomerVisible(true)
-    } finally { setFetchingCarrier(false) }
+  const loadTracking = useCallback(async () => {
+    if (!manifestId) return
+    setLoading(true)
+    const [detailResult, carrierResult] = await Promise.allSettled([
+      getManifestTracking(manifestId),
+      listCarrierTrackingOptions(),
+    ])
+    const options = carrierResult.status === 'fulfilled' ? carrierResult.value : []
+    const next = detailResult.status === 'fulfilled' ? detailResult.value : null
+    setCarriers(options)
+    setDetail(next)
+    if (next) {
+      setShippingCompany(next.connection.shippingCompanyName)
+      setProvider(options.some((item) => item.provider === next.connection.provider)
+        ? next.connection.provider
+        : 'OTHER')
+      setExternalReference(next.connection.externalReference)
+    }
+    const failures = [
+      detailResult.status === 'rejected' ? `Manifest movements: ${userFacingError(detailResult.reason)}` : '',
+      carrierResult.status === 'rejected' ? `Carrier links: ${userFacingError(carrierResult.reason)}` : '',
+    ].filter(Boolean)
+    if (failures.length) {
+      notify({
+        title:detailResult.status === 'rejected' ? 'Manifest tracking could not be loaded' : 'Carrier links could not be loaded',
+        detail:`${failures.join(' ')} The remaining tracking controls are still available.`,
+        tone:'danger',
+      })
+    }
+    setLoading(false)
+  }, [manifestId, notify])
+
+  useEffect(() => { void loadTracking() }, [loadTracking])
+  useEffect(() => {
+    if (!manifest || detail) return
+    setShippingCompany(manifest.containerName || '')
+    setExternalReference(isAir ? manifest.airwayBillNumber || '' : manifest.containerNumber || '')
+  }, [detail, isAir, manifest])
+  useEffect(() => {
+    if (!manifest || message || editingEvent) return
+    setMessage(statusMessage(status, manifest.portOfLoading, manifest.portOfDischarge))
+  }, [editingEvent, manifest, message, status])
+
+  const selectedCarrier = carriers.find((item) => item.provider === provider)
+  const affected = manifest?.lineItems ?? []
+  const invoiceNumbers = affected.map((line) => line.invoiceNumber || line.shipmentNumber || line.trackingNumber).filter(Boolean)
+  const validReference = provider !== 'MSC' || isAir
+    || /^[A-Z]{4}\d{7}$/.test(externalReference.trim().toUpperCase())
+  const companyName = provider === 'OTHER' ? shippingCompany.trim() : selectedCarrier?.name ?? shippingCompany.trim()
+  const canCorrectJourney = user?.role === 'MD' || user?.role === 'Manager'
+  const connectionClosed = Boolean(detail && ['InTransit','Delayed','Arrived','Delivered'].includes(detail.connection.status))
+  const journeyComplete = Boolean(detail && ['Arrived','Delivered'].includes(detail.connection.status))
+  const canConnect = Boolean(manifestId && companyName && externalReference.trim()
+    && validReference && !connectionClosed && hasPermission('operations:manage'))
+  const resolvedPlace = status === 'Departed'
+    ? manifest?.portOfLoading ?? ''
+    : status === 'Arrived'
+      ? manifest?.portOfDischarge ?? ''
+      : place.trim()
+  const events = useMemo(() => {
+    const unique = new Map<string, ManifestTrackingEvent>()
+    for (const event of detail?.events.items ?? []) {
+      const key = eventFingerprint(event)
+      if (!unique.has(key)) unique.set(key, event)
+    }
+    return [...unique.values()].sort((left, right) =>
+      new Date(right.occurredAt).getTime() - new Date(left.occurredAt).getTime())
+  }, [detail?.events.items])
+  const journeyEvents = useMemo(() => sortTrackingJourneyEvents(events), [events])
+  const canPublish = Boolean(detail && message.trim() && occurredAt
+    && (!journeyComplete || Boolean(editingEvent))
+    && (!editingEvent || canCorrectJourney)
+    && hasPermission('operations:manage'))
+  const latestPublished = events.find((event) => event.reviewState === 'Published')
+  const previewStatus = message.trim() ? status : latestPublished?.publicTitle ?? status
+  const previewMessage = message.trim() || latestPublished?.publicDescription || 'Write a checked movement update to preview the customer message.'
+  const previewPlace = resolvedPlace || latestPublished?.place || 'Transit location not published'
+  const previewTime = message.trim() ? occurredAt : latestPublished?.occurredAt ?? occurredAt
+
+  const changeProvider = (nextProvider: string) => {
+    const next = carriers.find((item) => item.provider === nextProvider)
+    setProvider(nextProvider)
+    if (next && nextProvider !== 'OTHER') setShippingCompany(next.name)
   }
 
+  const changeStatus = (nextStatus: PublicStatus) => {
+    if (!manifest) return
+    setStatus(nextStatus)
+    setPlace('')
+    setMessage(statusMessage(nextStatus, manifest.portOfLoading, manifest.portOfDischarge))
+  }
+
+  const startEditing = (event: ManifestTrackingEvent) => {
+    if (!canCorrectJourney) return
+    const nextStatus = (event.publicTitle || event.internalTitle) as PublicStatus
+    if (!publicStatuses.includes(nextStatus)) return
+    setEditingEvent(event)
+    setStatus(nextStatus)
+    setPlace(event.place ?? '')
+    setMessage(event.publicDescription || event.internalDescription)
+    setOccurredAt(localDateTime(new Date(event.occurredAt)))
+  }
+
+  const cancelEditing = () => {
+    if (!manifest) return
+    setEditingEvent(null)
+    setStatus('Departed')
+    setPlace('')
+    setMessage(statusMessage('Departed', manifest.portOfLoading, manifest.portOfDischarge))
+    setOccurredAt(localDateTime())
+  }
+
+  const saveConnection = async () => {
+    if (!manifestId || !canConnect) return
+    setConnectConfirmOpen(false)
+    setSavingConnection(true)
+    try {
+      await connectManifestTracking({
+        manifestId,
+        currentRowVersion:detail?.connection.rowVersion,
+        provider,
+        shippingCompanyName:companyName,
+        externalReference:externalReference.trim().toUpperCase(),
+        reason:'Save the external carrier page and reference used for this manifest',
+      })
+      await Promise.all([
+        loadTracking(),
+        refreshOperations(),
+        queryClient.invalidateQueries({ queryKey:['dashboard-overview'] }),
+      ])
+      notify({
+        title:isAir ? 'Air reference saved' : 'Container number saved',
+        detail:isAir
+          ? `${companyName} is ready for staff checks. The air reference is now also shown on ${manifest.manifestNumber}.`
+          : `${externalReference.trim().toUpperCase()} is now also set on ${manifest.manifestNumber}. You do not need to enter it again.`,
+      })
+    } catch (error) {
+      notify({ title:'Carrier reference was not saved', detail:userFacingError(error), tone:'danger' })
+    } finally {
+      setSavingConnection(false)
+    }
+  }
+
+  const copyReference = async () => {
+    try {
+      await navigator.clipboard.writeText(externalReference)
+      notify({ title:'Reference copied', detail:externalReference, presentation:'toast' })
+    } catch {
+      notify({ title:'Copy was blocked', detail:'Select the reference and copy it manually.', tone:'danger' })
+    }
+  }
+
+  const publish = async () => {
+    if (!manifestId || !detail || !canPublish) return
+    setPublishConfirmOpen(false)
+    setPublishing(true)
+    try {
+      if (editingEvent) {
+        await editManifestTrackingUpdate({
+          manifestId,
+          eventId:editingEvent.id,
+          rowVersion:editingEvent.rowVersion,
+          message:message.trim(),
+          place:status === 'In transit' ? place.trim() : undefined,
+          occurredAt:new Date(occurredAt).toISOString(),
+          reason:'Correct the published BiGSAM customer movement update',
+        })
+      } else {
+        await publishManifestTrackingUpdate({
+          manifestId,
+          rowVersion:detail.connection.rowVersion,
+          status,
+          message:message.trim(),
+          place:status === 'In transit' ? place.trim() : undefined,
+          occurredAt:new Date(occurredAt).toISOString(),
+          showToCustomer:true,
+          reason:'Publish a checked BiGSAM movement to linked invoice tracking pages',
+        })
+      }
+      setEditingEvent(null)
+      setStatus('Departed')
+      setPlace('')
+      setMessage(manifest ? statusMessage('Departed', manifest.portOfLoading, manifest.portOfDischarge) : '')
+      setOccurredAt(localDateTime())
+      await Promise.all([
+        loadTracking(),
+        refreshOperations(),
+        queryClient.invalidateQueries({ queryKey:['dashboard-overview'] }),
+      ])
+      notify({
+        title:editingEvent ? 'Tracking update corrected' : 'Tracking update published',
+        detail:`${affected.length} linked invoice tracking page${affected.length === 1 ? '' : 's'} now show the same status, time and message.`,
+      })
+    } catch (error) {
+      notify({ title:'Tracking update was not saved', detail:userFacingError(error), tone:'danger' })
+    } finally {
+      setPublishing(false)
+    }
+  }
+
+  if (!manifest) return <Card><EmptyState icon={<Ship size={21}/>} eyebrow="Manifest not found" title="This manifest is no longer available" description="Return to tracking and choose an active Air or Sea manifest." action={<Link className="button button-primary button-sm" to="/operations/tracking">Back to tracking</Link>}/></Card>
+
+  const ModeIcon = isAir ? Plane : Ship
+  const connectionReady = Boolean(detail)
+  const draftReady = Boolean(detail && message.trim() && occurredAt)
+
   return <>
-    <Link className="text-link mb-3" to="/operations/tracking"><ChevronLeft size={14}/>Back to manifest tracking</Link>
-    <PageHeader eyebrow={`${shipment.batch} · shared ${shipment.mode.toLowerCase()} load`} title={shipment.trackingNumber} description={`${shipment.route} · ${shipment.pieces} customer pieces · ${shipment.weight} · moved by a partner carrier`} actions={<><ExportMenu filename={`${shipment.trackingNumber}-history`} rows={exportRows}/><StatusPill>{shipment.status}</StatusPill></>}/>
-    <div className="finance-control-strip"><ShieldCheck size={17}/><div><strong>Confirmed milestones—not live GPS</strong><span>BiGSAM publishes checked warehouse, customs and partner-carrier events so customers receive useful updates without claiming direct control of the ship or aircraft.</span></div></div>
-    <div className="workspace-grid">
-      <div className="space-y-3.5">
-        <Card>
-          <SectionHeader title="Third-party tracking" description="Fetch from the carrier, check it, then decide what clients see" action={<StatusPill tone="green">Live carrier</StatusPill>}/>
-          <div className="tracking-provider">
-            <div className="tracking-provider-head"><div className="integration-icon tone-blue"><Anchor size={19}/></div><div><strong>MSC container tracking</strong><span>Uses the BiGSAM server adapter. MSC credentials never enter the browser.</span></div></div>
-            <div className="form-grid mt-4"><div><label className="field-label" htmlFor="carrier-provider">Carrier</label><select id="carrier-provider" className="field-select" value={provider} onChange={(event) => setProvider(event.target.value)}><option>MSC</option><option disabled>More carriers coming later</option></select></div><div><label className="field-label" htmlFor="msc-reference-type">Reference type</label><select id="msc-reference-type" className="field-select" value={referenceType} onChange={(event) => setReferenceType(event.target.value as MscReferenceType)}><option value="ContainerNumber">Container number</option><option value="BillOfLading">Bill of lading</option><option value="BookingNumber">Booking number</option></select></div><div><label className="field-label" htmlFor="external-tracking">MSC reference</label><input id="external-tracking" className="field-input" value={externalTracking} onChange={(event) => setExternalTracking(event.target.value.toUpperCase())} placeholder={referenceType === 'ContainerNumber' ? 'DFSU7298082':'Enter the MSC reference'}/>{externalTracking.trim() && !validMscReference && <small className="text-red-600">Use four letters and seven digits, for example DFSU7298082.</small>}</div></div>
-            <div className="tracking-steps"><div><span>1</span>Fetch MSC data</div><div><span>2</span>Staff checks it</div><div><span>3</span>Publish to clients</div></div>
-            <Button className="mt-4" loading={fetchingCarrier} disabled={!externalTracking.trim() || !validMscReference || provider !== 'MSC' || !hasPermission('operations:manage') || !manifest} onClick={() => setCarrierConfirmOpen(true)}><RefreshCw size={14}/>Fetch latest MSC event</Button>
-          </div>
-          {carrierUpdate && <div className="mt-4"><MscTrackingPreview update={carrierUpdate}/></div>}
-        </Card>
-        <Card><SectionHeader title="Shared-load history" description="Checked internal events and customer website updates"/>{shipment.milestones.length ? <div className="timeline">{shipment.milestones.map((item,index) => <div className="timeline-item" key={item.id}><div className={`timeline-marker ${index === 0 ? 'current':''}`}><PackageCheck size={13}/></div><div className="timeline-copy"><div><strong>{item.status}</strong><StatusPill tone={item.customerVisible ? 'green':'slate'}>{item.customerVisible ? 'Shown to client':'Internal only'}</StatusPill></div><p>{item.note}</p><span><MapPin size={11}/>{item.location} · <Clock3 size={11}/>{item.timestamp} · {item.editedBy}</span></div></div>)}</div> : <EmptyState compact icon={<Clock3 size={18}/>} eyebrow="Tracking history ready" title="No movement updates yet" description="The first checked warehouse or carrier event will start this permanent timeline."/>}</Card>
-        <Card><SectionHeader title="Receiver details" description="Used only for delivery or hub pickup"/><div className="detail-list"><div className="detail-row"><span>Name</span><strong>{shipment.receiver.name}</strong></div><div className="detail-row"><span>Phone</span><strong>{shipment.receiver.phone}</strong></div><div className="detail-row"><span>Email</span><strong>{shipment.receiver.email}</strong></div><div className="detail-row"><span>Delivery</span><strong>{shipment.receiver.deliveryType}</strong></div>{shipment.receiver.deliveryType === 'Home delivery' && <div className="detail-row"><span>Address</span><strong>{shipment.receiver.address}</strong></div>}<div className="detail-row"><span>Invoice</span><strong>{shipment.receiver.invoiceNumber}</strong></div></div></Card>
+    <section className="tracking-detail-hero">
+      <Link className="tracking-detail-back" to="/operations/tracking"><ChevronLeft size={14}/>All manifest tracking</Link>
+      <div className="tracking-detail-heading">
+        <div className={`tracking-detail-mode mode-${manifest.mode.toLowerCase()}`}><ModeIcon size={21}/><span>{manifest.mode} manifest</span></div>
+        <div><span>{manifest.manifestNumber}</span><h1>Verify the movement. Publish the BiGSAM update.</h1><p>One approved update is sent to every linked invoice without exposing the carrier reference.</p></div>
+        <span className={`tracking-state-text ${detail?.connection.status === 'Delayed' ? 'is-attention' : connectionReady ? 'is-ready' : 'is-pending'}`}>{loading ? 'Loading' : readableTrackingStatus(detail?.connection.status)}</span>
       </div>
-      <aside className="space-y-3.5">
-        <Card><SectionHeader title="Publish a tracking update" description="Edit and check it before clients are told"/><div className="form-section"><label className="field-label" htmlFor="shipment-status">New status</label><select id="shipment-status" className="field-select" value={status} onChange={(event) => setStatus(event.target.value as ShipmentStatus)}>{statuses.map((item) => <option key={item}>{item}</option>)}</select><label className="field-label mt-3" htmlFor="shipment-location">Current location</label><input id="shipment-location" className="field-input" value={location} onChange={(event) => setLocation(event.target.value)}/><label className="field-label mt-3" htmlFor="shipment-note">Simple client update</label><textarea id="shipment-note" className="field-textarea" value={note} onChange={(event) => setNote(event.target.value)} placeholder="Example: The ship will leave one day later because of port checks."/><button className={`visibility-choice ${customerVisible ? 'active':''}`} onClick={() => setCustomerVisible((value) => !value)}>{customerVisible ? <Eye size={15}/>:<EyeOff size={15}/>}<span><strong>{customerVisible ? 'Show on customer website':'Keep internal only'}</strong><small>{customerVisible ? `This updates ${affected.length} clients.`:'Clients will not see this update.'}</small></span></button><Button variant="primary" className="mt-3 w-full" disabled={!note.trim() || !hasPermission('operations:manage')} onClick={() => setConfirmOpen(true)}><Send size={14}/>Review and publish</Button></div></Card>
-        {shipment.carrier && <Card><SectionHeader title="Carrier link" description="Current external tracking binding"/><div className="detail-list"><div className="detail-row"><span>Carrier</span><strong>{shipment.carrier.provider}</strong></div><div className="detail-row"><span>Container</span><strong>{shipment.carrier.containerNumber}</strong></div><div className="detail-row"><span>Bill of lading</span><strong>{shipment.carrier.billOfLading}</strong></div><div className="detail-row"><span>Last fetch</span><strong>{shipment.carrier.lastSync}</strong></div></div></Card>}
-        <Card><SectionHeader title="Customers in this shared load" description={`${affected.length} customers receive the same confirmed carrier update`}/>{affected.length ? <div className="side-list">{affected.map((customer) => <button className="side-item w-full text-left" key={customer.id} onClick={() => navigate(`/customers/${customer.id}/history`)}><Avatar initials={customer.initials} size="sm" tone="blue"/><div className="side-item-copy"><strong>{customer.name}</strong><span>{maskedPhone(customer.phone)} · {maskedEmail(customer.email)}</span></div></button>)}</div> : <EmptyState compact icon={<PackageCheck size={18}/>} eyebrow="Shared load ready" title="No customers linked yet" description="Attach customer shipments to this manifest before publishing a shared tracking update."/>}</Card>
+      <div className="tracking-route-overview">
+        <div><span>From</span><strong>{manifest.portOfLoading}</strong></div>
+        <div className="tracking-route-line"><span/><ModeIcon size={16}/><span/></div>
+        <div><span>To</span><strong>{manifest.portOfDischarge}</strong></div>
+        <div className="tracking-route-meta"><div><UsersRound size={14}/><span>Linked invoices</span><strong>{affected.length}</strong></div><div><Clock3 size={14}/><span>Expected arrival</span><strong>{displayDate(detail?.connection.estimatedAt ?? manifest.clearedDate)}</strong></div></div>
+      </div>
+    </section>
+
+    <div className="tracking-step-strip" aria-label="Tracking update progress">
+      <div className={connectionReady ? 'is-complete':'is-current'}><span>{connectionReady ? <Check size={14}/>:'1'}</span><div><strong>Carrier reference</strong><small>Private staff record</small></div></div>
+      <i aria-hidden="true"/>
+      <div className={connectionReady ? draftReady ? 'is-complete':'is-current':''}><span>{draftReady ? <Check size={14}/>:'2'}</span><div><strong>Checked movement</strong><small>Stage, time and customer message</small></div></div>
+      <i aria-hidden="true"/>
+      <div className={draftReady ? 'is-current':''}><span>3</span><div><strong>Customer preview</strong><small>Review before publishing</small></div></div>
+    </div>
+
+    <div className="tracking-workspace-layout">
+      <div className="tracking-edit-stack">
+        <Card className="tracking-workflow-card">
+          <div className="tracking-workflow-head"><span>1</span><div><small>Private staff check</small><h2>Connect the carrier reference</h2><p>Save the reference used to verify this manifest. Customers never see it.</p></div>{connectionReady && <strong className="tracking-complete-label"><CheckCircle2 size={14}/>Saved</strong>}</div>
+          <div className="tracking-workflow-body">
+            <div className="form-grid">
+              <div><label className="field-label" htmlFor="tracking-provider">Carrier website *</label><AppSelect id="tracking-provider" className="field-select" value={provider} disabled={connectionClosed} onChange={(event) => changeProvider(event.target.value)}>{carriers.map((item) => <option key={item.provider} value={item.provider}>{item.name}</option>)}</AppSelect></div>
+              <div><label className="field-label" htmlFor="carrier-reference">{isAir ? 'Air tracking reference':'Container number'} *</label><input id="carrier-reference" className="field-input" value={externalReference} disabled={connectionClosed} onChange={(event) => setExternalReference(event.target.value.toUpperCase())} placeholder={isAir ? 'Enter the carrier reference':'DFSU7298082'}/></div>
+              {provider === 'OTHER' && <div className="form-grid-span"><label className="field-label" htmlFor="shipping-company">Carrier or airline name *</label><input id="shipping-company" className="field-input" value={shippingCompany} disabled={connectionClosed} onChange={(event) => setShippingCompany(event.target.value)} placeholder="Enter the official carrier name"/></div>}
+            </div>
+            {connectionClosed && <div className="issue-caution mt-3" role="status"><ShieldCheck size={15}/><p><strong>Carrier reference locked after departure.</strong> The official journey can only be corrected by the MD or Manager, with a typed confirmation.</p></div>}
+            {!validReference && <div className="tracking-field-error">MSC container numbers use four letters followed by seven digits, for example DFSU7298082.</div>}
+            <div className="tracking-workflow-actions">
+              <Button loading={savingConnection} disabled={!canConnect} onClick={() => setConnectConfirmOpen(true)}><Anchor size={14}/>{connectionClosed ? 'Reference locked after departure' : detail ? 'Update private reference':'Save private reference'}</Button>
+              {externalReference ? <Button variant="secondary" onClick={() => void copyReference()}><Copy size={14}/>Copy</Button> : null}
+              {selectedCarrier?.trackingPageUrl ? <a className="button button-secondary button-md" href={selectedCarrier.trackingPageUrl} target="_blank" rel="noreferrer"><ExternalLink size={14}/>Check on {selectedCarrier.name}</a> : null}
+            </div>
+          </div>
+        </Card>
+
+        <Card className={`tracking-workflow-card ${!connectionReady ? 'is-locked':''}`}>
+          <div className="tracking-workflow-head"><span>2</span><div><small>BiGSAM customer update</small><h2>{editingEvent ? `Edit ${status.toLowerCase()} update` : 'Record the checked movement'}</h2><p>Departed and Arrived use the route hubs automatically. Add as many In transit updates as the journey needs.</p></div>{!connectionReady ? <strong className="tracking-lock-label"><Link2 size={14}/>Connect carrier first</strong> : editingEvent ? <Button variant="secondary" size="sm" onClick={cancelEditing}><X size={13}/>Cancel edit</Button> : null}</div>
+          <div className="tracking-workflow-body">
+            <div className="form-grid">
+              <div><label className="field-label" htmlFor="public-status">Journey stage *</label><AppSelect id="public-status" className="field-select" value={status} disabled={!connectionReady || Boolean(editingEvent) || journeyComplete} onChange={(event) => changeStatus(event.target.value as PublicStatus)}>{publicStatuses.map((item) => <option key={item}>{item}</option>)}</AppSelect></div>
+              <div>
+                <label className="field-label" htmlFor={status === 'In transit' ? 'public-location' : undefined}>{status === 'In transit' ? 'Transit location' : status === 'Departed' ? 'Departure hub' : 'Arrival hub'}</label>
+                {status === 'In transit'
+                  ? <><input id="public-location" className="field-input" value={place} disabled={!connectionReady} onChange={(event) => setPlace(event.target.value)} placeholder="Leave blank, or add the checked transit location"/><small className="tracking-field-note">A transit location is optional and can be added on any later update.</small></>
+                  : <div className="tracking-fixed-location"><MapPin size={15}/><span>{resolvedPlace}</span><small>Set automatically from this manifest route</small></div>}
+              </div>
+            </div>
+            <div className="tracking-message-field"><label className="field-label" htmlFor="public-message">Description *</label><textarea id="public-message" className="field-textarea" value={message} disabled={!connectionReady} onChange={(event) => setMessage(event.target.value)} placeholder="Write the clear update customers should see."/><small>{message.length}/500 · This description remains editable from the journey below.</small></div>
+            <div className="form-grid">
+              <div><label className="field-label" htmlFor="movement-time">Movement date and time *</label><input id="movement-time" type="datetime-local" className="field-input" value={occurredAt} disabled={!connectionReady} max={localDateTime(new Date(Date.now() + 5 * 60_000))} onChange={(event) => setOccurredAt(event.target.value)}/></div>
+              <div className="tracking-publish-destination"><Eye size={16}/><span><strong>Publishes to every linked invoice</strong><small>{affected.length} customer tracking page{affected.length === 1 ? '' : 's'} will receive this checked update.</small></span></div>
+            </div>
+          </div>
+        </Card>
+      </div>
+
+      <aside className="tracking-customer-preview">
+        <div className="tracking-preview-head"><div><span><Eye size={12}/>Customer website preview</span><strong>What linked customers will see</strong></div><small>Carrier reference hidden</small></div>
+        <div className="tracking-preview-screen">
+          <div className="tracking-preview-brand"><span>BGL</span><div><strong>BiGSAM Global Logistics</strong><small>Verified shipment update</small></div></div>
+          <div className="tracking-preview-status"><span className={previewStatus.toLowerCase().replace(/\s+/g,'-')}>{previewStatus}</span><small>{displayDate(previewTime, true)}</small><h3>{previewMessage}</h3><p><MapPin size={14}/>{previewPlace}</p></div>
+          <div className="tracking-preview-route"><div><span>From</span><strong>{manifest.portOfLoading}</strong></div><div><ModeIcon size={16}/><span/></div><div><span>To</span><strong>{manifest.portOfDischarge}</strong></div></div>
+          {detail?.connection.estimatedAt || manifest.clearedDate ? <div className="tracking-preview-eta"><Clock3 size={15}/><span>Expected arrival</span><strong>{displayDate(detail?.connection.estimatedAt || manifest.clearedDate)}</strong></div> : null}
+          <div className="tracking-preview-invoices"><span>Applied to</span><strong>{invoiceNumbers.length} customer invoice{invoiceNumbers.length === 1 ? '':'s'}</strong><div>{invoiceNumbers.map((invoice) => <small key={invoice}>{invoice}</small>)}</div></div>
+        </div>
+        <div className="tracking-preview-safety"><ShieldCheck size={14}/><span>Customers see only BiGSAM wording, route, date, location and ETA.</span></div>
+        <Button className="w-full" variant="primary" loading={publishing} disabled={!canPublish} onClick={() => setPublishConfirmOpen(true)}><Send size={14}/>{editingEvent ? 'Review and save changes' : 'Review and publish update'}</Button>
+        {!canPublish && <p className="tracking-publish-help">{!connectionReady ? 'Save the carrier reference first.' : journeyComplete && !editingEvent ? 'This manifest has arrived. No further movement can be added; the journey remains in history.' : editingEvent && !canCorrectJourney ? 'Only the MD or Manager can correct an official journey update.' : !message.trim() ? 'Write the customer update to continue.' : 'Complete the required movement details.'}</p>}
       </aside>
     </div>
-    <ConfirmDialog open={carrierConfirmOpen} onClose={() => setCarrierConfirmOpen(false)} onConfirm={() => void fetchCarrier()} title="Fetch this MSC shipment?" description={`${externalTracking} will be sent to the server-side MSC adapter as a ${referenceType}.`} impact="The fetched event remains an internal draft until a staff member checks and publishes it." phrase="FETCH" confirmLabel="Fetch MSC event"/>
-    <ConfirmDialog open={confirmOpen} onClose={() => setConfirmOpen(false)} onConfirm={publish} title="Publish this cargo update?" description={`${affected.length} customers linked to ${shipment.batch} may see this checked milestone.`} impact={`${status} · ${location} · ${customerVisible ? 'Visible on the customer website and added to client history.':'Internal staff only.'}`} phrase={customerVisible ? 'PUBLISH':undefined} confirmLabel={customerVisible ? 'Publish update':'Save internal update'}/>
+
+    <Card className="tracking-history-card">
+      <div className="tracking-history-heading"><div><span>Official shipment journey</span><h2>Departed · In transit · Arrived</h2><p>Arrival is the final movement. Older carrier imports and estimates stay archived; only staff-checked updates reach customers.</p></div><strong>{events.length} update{events.length === 1 ? '':'s'}</strong></div>
+      {journeyEvents.length ? <ol className="tracking-event-list">{journeyEvents.map((event, index) => <li key={event.id} className={event.reviewState === 'Published' ? 'is-published':'is-internal'}>
+        <div className="tracking-event-marker">{index === journeyEvents.length - 1 ? <CheckCircle2 size={14}/>:<span/>}</div>
+        <div className="tracking-event-time"><strong>{displayDate(event.occurredAt)}</strong><small>{displayDate(event.occurredAt, true).split(', ').at(-1)}</small></div>
+        <div className="tracking-event-copy"><div><strong>{event.publicTitle || event.internalTitle}</strong><span>{eventStateLabel(event)}</span>{canCorrectJourney && <button type="button" className="tracking-event-edit" onClick={() => startEditing(event)}><Pencil size={11}/>Edit</button>}</div><p>{event.publicDescription || event.internalDescription}</p><small><MapPin size={11}/>{event.place || 'Transit location not published'}</small></div>
+      </li>)}</ol> : <EmptyState compact icon={<Ship size={19}/>} eyebrow={loading ? 'Loading history':'Journey ready'} title={loading ? 'Loading movement history…':'No movements published yet'} description="The first checked BiGSAM update will appear here and on each linked customer tracking page."/>}
+    </Card>
+
+    <ConfirmDialog open={connectConfirmOpen} onClose={() => setConnectConfirmOpen(false)} onConfirm={() => void saveConnection()} title={detail ? 'Update this private carrier reference?':'Save this private carrier reference?'} description={`${externalReference || 'The reference'} will be kept with ${manifest.manifestNumber} for staff checks.`} impact={isAir ? 'The air reference will also update this manifest automatically. Customers continue to track only with their BiGSAM invoice number.' : 'The container number will also update this manifest automatically. Customers continue to track only with their BiGSAM invoice number.'} phrase={detail ? 'UPDATE':'CONNECT'} confirmLabel={detail ? 'Update reference':'Save reference'}/>
+    <ConfirmDialog open={publishConfirmOpen} onClose={() => setPublishConfirmOpen(false)} onConfirm={() => void publish()} title={editingEvent ? 'Confirm this protected journey edit?' : 'Publish this customer update?'} description={`${status} · ${resolvedPlace || 'No transit location published'}.`} impact={editingEvent ? 'This changes an official departed journey, updates linked shipments and invoices, and is retained in the audit history.' : `${affected.length} linked invoice tracking page${affected.length === 1 ? '' : 's'} will show this exact stage, description, location and time.`} phrase={editingEvent ? 'CONFIRM EDIT':'PUBLISH'} confirmLabel={editingEvent ? 'Confirm edit':'Publish update'}/>
   </>
 }

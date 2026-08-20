@@ -1,6 +1,6 @@
 import type { BranchId, Currency, FinancialTransaction, Invoice } from '../types'
 
-export type AccountingAccountType = 'Asset' | 'Liability' | 'Revenue' | 'Expense'
+export type AccountingAccountType = 'Asset' | 'Liability' | 'Equity' | 'Revenue' | 'Expense'
 
 export interface AccountingLine {
   accountCode: string
@@ -33,6 +33,15 @@ export interface AccountingAccount {
   entries: number
 }
 
+export function accountingDateKey(value: string) {
+  const iso = value.match(/^(\d{4}-\d{2}-\d{2})/)
+  if (iso) return iso[1]
+  const display = value.match(/^(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})/)
+  if (!display) return ''
+  const month = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'].indexOf(display[2]) + 1
+  return month > 0 ? `${display[3]}-${String(month).padStart(2,'0')}-${display[1].padStart(2,'0')}` : ''
+}
+
 interface AccountingModelInput {
   invoices: Invoice[]
   transactions: FinancialTransaction[]
@@ -44,12 +53,15 @@ interface AccountingModelInput {
 const accountNames: Record<string, { name:string; type:AccountingAccountType }> = {
   '1000':{ name:'Cash', type:'Asset' },
   '1010':{ name:'Bank', type:'Asset' },
-  '1020':{ name:'Card payments clearing', type:'Asset' },
-  '1100':{ name:'Client invoice balances', type:'Asset' },
-  '2100':{ name:'Customer credit available', type:'Liability' },
-  '4000':{ name:'Shipping service revenue', type:'Revenue' },
+  '1020':{ name:'Card payments waiting to clear', type:'Asset' },
+  '1100':{ name:'Customers still owe', type:'Asset' },
+  '2000':{ name:'Loans owed by the company', type:'Liability' },
+  '2100':{ name:'Customer credit left', type:'Liability' },
+  '3000':{ name:'Owner funds introduced', type:'Equity' },
+  '4000':{ name:'Shipping sales income', type:'Revenue' },
+  '4100':{ name:'Other company income', type:'Revenue' },
   '5000':{ name:'Shipping and purchase costs', type:'Expense' },
-  '5200':{ name:'Running expenses', type:'Expense' },
+  '5200':{ name:'Day-to-day company costs', type:'Expense' },
 }
 
 function branchMatches(value: string, branch: BranchId) {
@@ -108,17 +120,34 @@ export function buildAccountingModel({ invoices, transactions, branch, currency,
     })
   })
 
-  transactions.filter((transaction) => transaction.status !== 'Pending' && branchMatches(transaction.branch, branch)).forEach((transaction) => {
+  const scopedTransactions = transactions.filter((transaction) => transaction.status !== 'Pending' && branchMatches(transaction.branch, branch))
+  scopedTransactions.forEach((transaction) => {
     const amount = converted(transaction.amount, transaction.currency, currency, convert)
     const bankCode = cashAccount(transaction)
     let source: AccountingJournal['source'] = 'Adjustment'
     let lines: AccountingLine[]
-    if (transaction.direction === 'Credit') {
-      source = 'Payment'
-      lines = [line(bankCode, amount, 0), line(transaction.invoiceId ? '1100' : '4000', 0, amount)]
-    } else if (transaction.category === 'Reversal' && transaction.reversalOf) {
+    if (transaction.category === 'Reversal' && transaction.reversalOf) {
       source = 'Reversal'
-      lines = [line(transaction.invoiceId ? '1100' : '5200', amount, 0), line(bankCode, 0, amount)]
+      const original = scopedTransactions.find((item) => item.id === transaction.reversalOf)
+      const originalBankCode = original ? cashAccount(original) : bankCode
+      const originalCounterAccount = original?.invoiceId
+        ? '1100'
+        : original?.category === 'Purchase' ? '5000'
+          : original?.category === 'Expense' ? '5200'
+            : original?.category === 'Capital introduced' ? '3000'
+              : original?.category === 'Loan received' ? '2000'
+                : original?.category === 'Other income' ? '4100' : '4000'
+      lines = original?.direction === 'Debit'
+        ? [line(originalBankCode, amount, 0), line(originalCounterAccount, 0, amount)]
+        : [line(originalCounterAccount, amount, 0), line(originalBankCode, 0, amount)]
+    } else if (transaction.direction === 'Credit') {
+      source = 'Payment'
+      const creditAccount = transaction.invoiceId
+        ? '1100'
+        : transaction.category === 'Capital introduced' ? '3000'
+          : transaction.category === 'Loan received' ? '2000'
+            : transaction.category === 'Other income' || transaction.category === 'Adjustment' ? '4100' : '4000'
+      lines = [line(bankCode, amount, 0), line(creditAccount, 0, amount)]
     } else {
       source = transaction.category === 'Expense' ? 'Expense' : transaction.category === 'Purchase' ? 'Purchase' : 'Adjustment'
       lines = [line(transaction.category === 'Purchase' ? '5000' : '5200', amount, 0), line(bankCode, 0, amount)]
@@ -182,7 +211,7 @@ export function buildAccountingModel({ invoices, transactions, branch, currency,
     cashBalance:value(['1000', '1010', '1020']),
     receivables:value(['1100']),
     customerCreditAvailable:value(['2100']),
-    revenue:value(['4000']),
+    revenue:value(['4000', '4100']),
     expenses:value(['5000', '5200']),
   }
 }

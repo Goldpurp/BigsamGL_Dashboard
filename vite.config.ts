@@ -12,6 +12,7 @@ export default defineConfig(({ mode }) => {
     'Referrer-Policy': 'strict-origin-when-cross-origin',
     'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=()',
     'Cross-Origin-Opener-Policy': 'same-origin',
+    'X-Robots-Tag': 'noindex, nofollow, noarchive, nosnippet, noimageindex',
   }
 
   return {

@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import { CircleAlert, FileWarning, PackageCheck, ReceiptText, Ship } from 'lucide-react'
+import { CircleAlert, FileWarning, PackageCheck, ReceiptText, Ship, Warehouse } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { Card, EmptyState, MetricCard, PageHeader, SectionHeader, SeeAll, StatusPill } from '../components/ui'
 import { useApp } from '../context/AppContext'
@@ -8,10 +8,13 @@ import { useOperations } from '../context/OperationsContext'
 import { apiClient } from '../lib/api-client'
 import { branchName } from '../lib/branch-scope'
 import { money } from '../lib/format'
+import { reportingPeriodRange } from '../lib/reporting-period'
+import { shipmentIsAtOriginWarehouse } from '../lib/shipment-stage'
 
 interface OverviewApi {
   clients: number
   activeShipments: number
+  onTheMoveShipments: number
   deliveredShipments: number
   openPickups: number
   manifestWarnings: number
@@ -26,25 +29,14 @@ interface OverviewApi {
   }>
 }
 
-function selectedPeriod(value: string) {
-  const to = new Date()
-  const from = new Date(to)
-  if (value === 'Today') from.setHours(0, 0, 0, 0)
-  else if (value === 'Last 7 days') from.setDate(from.getDate() - 7)
-  else if (value === 'Last 90 days') from.setDate(from.getDate() - 90)
-  else if (value === 'This year') from.setMonth(0, 1), from.setHours(0, 0, 0, 0)
-  else from.setDate(1), from.setHours(0, 0, 0, 0)
-  return { from:from.toISOString(), to:to.toISOString() }
-}
-
 export default function OverviewPage() {
   const { branch, period, currency } = useApp()
   const { convert } = useExchangeRates()
   const { customerShipments, manifests, cargoIssues, invoices } = useOperations()
-  const range = selectedPeriod(period)
+  const range = reportingPeriodRange(period)
   const overviewQuery = useQuery({
     queryKey:['dashboard-overview', branch, period],
-    queryFn:()=>apiClient.request<OverviewApi>(`/api/dashboard/overview?from=${encodeURIComponent(range.from)}&to=${encodeURIComponent(range.to)}`),
+    queryFn:()=>apiClient.request<OverviewApi>(`/api/dashboard/overview?from=${encodeURIComponent(range.fromIso)}&to=${encodeURIComponent(range.toIso)}`),
     staleTime:30_000,
   })
 
@@ -56,18 +48,23 @@ export default function OverviewPage() {
     ? finance.reduce((sum,item)=>sum + convert(item.outstanding,item.currency as typeof currency,currency),0)
     : invoices.reduce((sum,item)=>sum + convert(item.balance,item.currency,currency),0)
   const activeShipments = overviewQuery.data?.activeShipments
-    ?? customerShipments.filter((item)=>!['Delivered','Cancelled'].includes(item.status)).length
+    ?? customerShipments.filter((item)=>shipmentIsAtOriginWarehouse(item, manifests)).length
+  const onTheMoveShipments = overviewQuery.data?.onTheMoveShipments
+    ?? customerShipments.filter((item)=>item.status === 'On the way').length
   const openIssues = cargoIssues.filter((item)=>item.status !== 'Resolved')
   const manifestAlerts = manifests.filter((manifest) =>
     !manifest.batchId ||
     !manifest.containerName ||
     cargoIssues.some((issue)=>issue.shipmentId === manifest.batchId && issue.status !== 'Resolved'))
+  const currentShipments = customerShipments.filter((item) =>
+    shipmentIsAtOriginWarehouse(item, manifests) || item.status === 'On the way')
   const branchLabel = branch === 'all' ? 'All branches' : branchName(branch)
 
   const metrics = [
     { label:'Money received', value:money(received,currency,true), change:`${finance.reduce((sum,item)=>sum+item.invoices,0) || invoices.length} invoices`, trend:'neutral' as const, detail:'recorded customer payments', tone:'green' as const, path:'/finance/payments', icon:ReceiptText },
-    { label:'Money still due', value:money(outstanding,currency,true), change:`${invoices.filter((item)=>item.balance>0).length} open`, trend:'neutral' as const, detail:'unpaid invoice balance', tone:'amber' as const, path:'/sales/invoices?status=outstanding', icon:CircleAlert },
-    { label:'Active shipments', value:String(activeShipments), change:`${customerShipments.length} total`, trend:'neutral' as const, detail:'not delivered or cancelled', tone:'blue' as const, path:'/shipments', icon:Ship },
+    { label:'Customer debt', value:money(outstanding,currency,true), change:`${invoices.filter((item)=>item.balance>0).length} open`, trend:'neutral' as const, detail:'unpaid customer invoice balance', tone:'amber' as const, path:'/sales/invoices?status=outstanding', icon:CircleAlert },
+    { label:'Active shipments', value:String(activeShipments), change:'At this hub', trend:'neutral' as const, detail:'bookings still in the warehouse', tone:'blue' as const, path:'/shipments?stage=warehouse', icon:Warehouse },
+    { label:'On the move', value:String(onTheMoveShipments), change:'Departed', trend:'neutral' as const, detail:'shipments currently in transit', tone:'green' as const, path:'/shipments?stage=on-the-move', icon:Ship },
     { label:'Needs attention', value:String(openIssues.length + manifestAlerts.length), change:`${openIssues.length} package issues`, trend:'neutral' as const, detail:'open cargo and manifest checks', tone:'red' as const, path:'/operations/item-issues', icon:FileWarning },
   ]
 
@@ -88,12 +85,12 @@ export default function OverviewPage() {
       <Card>
         <SectionHeader title="Latest shipments" description="The newest invoice-linked customer shipments" action={<SeeAll to="/shipments" label="Open shipments"/>}/>
         <div className="overview-shipment-list">
-          {customerShipments.slice(0,5).map((shipment)=><Link className="overview-shipment-row" to={`/shipments/${shipment.id}`} key={shipment.id}>
+          {currentShipments.slice(0,5).map((shipment)=><Link className="overview-shipment-row" to={`/shipments/${shipment.id}`} key={shipment.id}>
             <div className="exception-icon tone-blue"><Ship size={15}/></div>
             <div><strong>{shipment.id} · {shipment.customer}</strong><span>{shipment.route} · {shipment.status}</span></div>
             <div className="overview-shipment-payment"><StatusPill tone={shipment.paymentStatus === 'Paid' ? 'green' : shipment.paymentStatus === 'Partial' ? 'amber':'red'}>{shipment.paymentStatus}</StatusPill><small>{money(shipment.amountPaid,shipment.currency)} of {money(shipment.amount,shipment.currency)}</small></div>
           </Link>)}
-          {!customerShipments.length && <EmptyState icon={<PackageCheck size={20}/>} title="No shipments yet" description="Create the first shipment when a customer is ready to send goods."/>}
+          {!currentShipments.length && <EmptyState icon={<PackageCheck size={20}/>} title="No current shipments" description="Warehouse and in-transit shipments appear here. Arrived and delivered records remain in shipment history."/>}
         </div>
       </Card>
 
@@ -105,7 +102,7 @@ export default function OverviewPage() {
             <div><strong>{issue.type} · {issue.trackingNumber}</strong><span>{issue.clientName} · {issue.currentLocation}</span><small>{issue.severity}</small></div>
             <StatusPill tone="red">Check</StatusPill>
           </Link>)}
-          {manifestAlerts.slice(0,Math.max(0,5-openIssues.length)).map((manifest)=><Link className="overview-manifest-row" to={`/operations/manifests/${manifest.id}`} key={manifest.id}>
+          {manifestAlerts.slice(0,Math.max(0,5-openIssues.length)).map((manifest)=><Link className="overview-manifest-row" to={`/operations/manifests/${manifest.manifestNumber}`} key={manifest.id}>
             <div className="exception-icon tone-red"><FileWarning size={15}/></div>
             <div><strong>{manifest.manifestNumber}</strong><span>{manifest.mode} · {manifest.portOfLoading} → {manifest.portOfDischarge}</span><small>Manifest details need completion</small></div>
             <StatusPill tone="red">Check</StatusPill>

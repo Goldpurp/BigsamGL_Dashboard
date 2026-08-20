@@ -14,12 +14,16 @@ export function printNamedDocument(
   if (!source) return false
 
   const previousTitle = document.title
+  const mobilePrint = window.matchMedia?.('(max-width: 620px)').matches
+    ?? window.innerWidth <= 620
   const host = document.createElement('div')
   host.className = 'print-document-host'
+  if (mobilePrint) host.classList.add('print-mobile-document')
   host.setAttribute('aria-hidden', 'true')
   host.appendChild(source.cloneNode(true))
   document.body.appendChild(host)
   document.body.classList.add('printing-document')
+  document.body.classList.toggle('printing-mobile-document', mobilePrint)
   document.title = title
 
   let cleaned = false
@@ -31,6 +35,7 @@ export function printNamedDocument(
     window.removeEventListener('afterprint', cleanup)
     host.remove()
     document.body.classList.remove('printing-document')
+    document.body.classList.remove('printing-mobile-document')
     document.title = previousTitle
   }
 

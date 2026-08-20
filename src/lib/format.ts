@@ -35,34 +35,31 @@ export function getStatusTone(status: string): Tone {
 
 export function safeRecordRef(value?: string | null, label = 'Ref') {
   const clean = String(value ?? '').trim()
-  if (!clean) return ''
-  const visible = clean.replace(/[^A-Za-z0-9]/g, '').slice(-3).toUpperCase()
-  return `${label} •••${visible}`
+  if (!clean) return `${label} not provided`
+  return isOpaqueIdentifier(clean) ? `${label} record` : clean
+}
+
+/**
+ * Returns true for database-owned identifiers that must never be presented as
+ * a useful reference to staff. These values can still be used internally for
+ * API requests and React keys.
+ */
+export function isOpaqueIdentifier(value?: string | null) {
+  const clean = String(value ?? '').trim()
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(clean)
+    || /^[0-9a-f]{32}$/i.test(clean)
 }
 
 export function visibleRecordReference(value?: string | null, label = 'Record') {
   const clean = String(value ?? '').trim()
-  if (!clean) return `${label} record`
-  const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(clean)
-    || /^[0-9a-f]{32}$/i.test(clean)
-  return isUuid ? `${label} record` : clean
+  if (!clean) return `${label} not provided`
+  return isOpaqueIdentifier(clean) ? `${label} record` : clean
 }
 
 export function maskedEmail(value?: string | null) {
-  const email = String(value ?? '').trim()
-  const [name, domain] = email.split('@')
-  if (!name || !domain) return ''
-  const visibleName = name.length <= 2 ? `${name[0] ?? ''}…` : `${name.slice(0, 2)}…${name.slice(-1)}`
-  const domainParts = domain.split('.')
-  const domainName = domainParts[0] ?? ''
-  const suffix = domainParts.slice(1).join('.')
-  return `${visibleName}@${domainName.slice(0, 2)}…${suffix ? `.${suffix}` : ''}`
+  return String(value ?? '').trim()
 }
 
 export function maskedPhone(value?: string | null) {
-  const phone = String(value ?? '').trim()
-  if (!phone) return ''
-  const digits = phone.replace(/\D/g, '')
-  if (digits.length <= 4) return phone
-  return `${phone.trim().startsWith('+') ? '+' : ''}••• ${digits.slice(-4)}`
+  return String(value ?? '').trim()
 }

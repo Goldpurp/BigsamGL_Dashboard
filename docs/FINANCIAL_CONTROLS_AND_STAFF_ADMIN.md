@@ -4,8 +4,8 @@ This dashboard uses sample data. The user interface demonstrates the required wo
 
 ## Company numbers
 
-- Invoice: `BGL0000INV` and above.
-- Receipt: `BGL000001RCT` and above.
+- Invoice: API-generated `BGL{12 random digits}INV`.
+- Receipt: API-generated `BGL{12 random digits}RCT`.
 - Transaction: `BGL000001TXN` and above.
 - The browser may preview the next number, but it must never issue the final number in production.
 - The API must allocate each number inside one database transaction using a database sequence and a `UNIQUE NOT NULL` index.
